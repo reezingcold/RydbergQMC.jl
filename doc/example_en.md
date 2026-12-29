@@ -17,7 +17,7 @@ The atoms are spaced a distance $a$ apart, and site numbering starts at 1. Set $
 
 $$
 H=\frac{\Omega}{2}\sum_i\sigma_i^x-\delta\sum_i n_i+
-  \sum_{i<j}V_{ij}n_i n_j,\qquad
+  \sum_{i\textless j}V_{ij}n_i n_j,\qquad
 V_{ij}=\Omega\left(\frac{R_b/a}{|i-j|}\right)^6\quad(i\ne j).
 $$
 
