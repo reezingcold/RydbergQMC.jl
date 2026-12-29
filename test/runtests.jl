@@ -7,4 +7,5 @@ using RydbergQMC, LinearAlgebra, Random, Test
     include("api.jl")
     include("legacy.jl")
     include("physics.jl")
+    include("entropy.jl")
 end

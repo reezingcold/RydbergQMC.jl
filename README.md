@@ -48,6 +48,18 @@ The ED energies are approximately **−7.86930** at $\beta=2$ and **−8.22376**
 | Finite temperature | Maximum expansion order | Increase `M` if the order approaches the cutoff. With `cutoff=:error` the run fails at 95% of `M`. |
 | Zero-temperature projection | Full even projector length | Double `M` and check convergence of the energy, densities, and correlations. Measure occupations at the midpoint. |
 
+### Second Rényi entropy
+
+For a zero-temperature half-chain estimate, use the model defined above.
+
+```julia
+r = renyi2_entropy(model; seed=17, profile=true)
+@show r.S2 r.stderr r.purity
+```
+
+Choose `method=:dynamic` (default), `:swap`, `:equilibrium` or `:endpoint`.
+See [subsystems, sampling options and saved endpoints](doc/entropy_en.md) and the [ring example](examples/entropy.jl).
+
 ### Examples and validation
 
 If you have a local copy of the repository, run these scripts from its root directory.
@@ -113,6 +125,18 @@ ED 给出的有限温度内能（$\beta=2$）约为 **−7.86930**，基态能�
 |---|---|---|
 | 有限温度 | 展开阶数的上限 | 阶数接近上限时增大 `M`。设置 `cutoff=:error` 后，达到上限的 95% 时会报错。 |
 | 零温投影 | 整条投影串的长度，必须为正偶数 | 将 `M` 加倍，分别检查能量、密度和关联是否稳定。占据数在投影串中点测量。 |
+
+### 二阶 Rényi 纠缠熵
+
+沿用上面定义的模型，一次调用即可计算零温半链纠缠熵。
+
+```julia
+r = renyi2_entropy(model; seed=17, profile=true)
+@show r.S2 r.stderr r.purity
+```
+
+可选 `method=:dynamic`（默认）、`:swap`、`:equilibrium` 或 `:endpoint`。
+详见[子系统选择、采样参数与端点复用](doc/entropy_cn.md)和[周期链示例](examples/entropy.jl)。
 
 ### 示例与验证
 
