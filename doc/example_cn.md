@@ -17,9 +17,10 @@ awk '/^```julia$/ {emit=1; next} /^```$/ {emit=0} emit' doc/example_cn.md |
 
 $$
 H=\frac{\Omega}{2}\sum_i\sigma_i^x-\delta\sum_i n_i+
-  \sum_{i<j}V_{ij}n_i n_j,\qquad
+  \sum_{i\textless j}V_{ij}n_i n_j,\qquad
 V_{ij}=\Omega\left(\frac{R_b/a}{|i-j|}\right)^6\quad(i\ne j).
 $$
+
 
 先构造一个实对称矩阵 `V`。对角元为零，失谐 $\delta$ 单独传给模型。保留所有原子对，首尾距离为 $6a$。
 
