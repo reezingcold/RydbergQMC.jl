@@ -23,7 +23,7 @@ julia --project=. examples/square.jl
 
 $$
 H=\frac{\Omega}{2}\sum_i\sigma_i^x-\delta\sum_i n_i+
-  \sum_{i<j} V_{ij}n_i n_j,\qquad n_i\in\{0,1\}.
+  \sum_{i\textless j} V_{ij}n_i n_j,\qquad n_i\in\{0,1\}.
 $$
 
 精确对角化（ED）保留横场正号。SSE 采用 [Merali 等人的论文](https://arxiv.org/abs/2107.00766v3) 式 (13) 的幺正变换，使横场项变号。能谱和占据数保持不变，测量横向自旋分量时需要对观测算符做一致的变换。以晶格间距为长度单位，Ω、δ 和 V 使用相同能量单位，β 的单位为能量的倒数。
