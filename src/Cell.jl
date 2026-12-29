@@ -1,222 +1,152 @@
-include("Lattice.jl")
+@enum OperatorKind::UInt8 Padding Site Flip Bond
 
-mutable struct CellSlice
-    type::String
-    sites::Vector{Int64}
+"""Immutable event. Site and Flip refer to the same site on both legs."""
+struct Operator
+    kind::OperatorKind
+    sites::NTuple{2,Int}
+end
+const PAD = Operator(Padding, (1,1))
+@inline is_endpoint(op) = op.kind == Site || op.kind == Flip
+@inline code(x::Bool, y::Bool) = (Int(x) << 1) | Int(y)
+@inline code(state, i, j) = code(state[i], state[j])
+
+abstract type Boundary end
+struct Thermal <: Boundary
+    β::Float64
+end
+struct Projector <: Boundary end
+
+"""
+A compressed operator string. The initial state and Flip events determine
+every time slice. Callback arguments are borrowed for one measurement.
+"""
+mutable struct Cell{B<:Boundary}
+    model::SSEModel
+    boundary::B
+    initial::Vector{Bool}
+    ops::Vector{Operator}
+    n::Int
+end
+
+expansion_order(c::Cell{Thermal}) = c.n
+site_identity_count(c::Cell{Projector}) = c.n
+Base.length(c::Cell) = length(c.ops)
+Base.firstindex(::Cell) = 1
+Base.lastindex(c::Cell) = length(c)
+Base.copy(c::Cell) = Cell(c.model, c.boundary, copy(c.initial), copy(c.ops), c.n)
+
+# Compatibility names are computed from the compressed representation.
+function Base.getproperty(c::Cell, key::Symbol)
+    key === :M && return length(getfield(c, :ops))
+    key === :L && return getfield(c, :model).L
+    key === :type && return getfield(c, :boundary) isa Thermal ? "finite-T" : "zero-T"
+    key === :slices && return snapshots(c, 1:length(c))
+    return getfield(c, key)
+end
+Base.propertynames(c::Cell, private::Bool=false) = (fieldnames(typeof(c))..., :M, :L, :type, :slices)
+
+"""Reconstruct the occupation after p operators (0 ≤ p ≤ M) in a reusable buffer."""
+function state_at!(dst::AbstractVector{Bool}, c::Cell, p::Integer)
+    0 <= p <= c.M || throw(BoundsError(c, p))
+    Base.require_one_based_indexing(dst)
+    length(dst) == c.L || throw(DimensionMismatch("expected a buffer of length L"))
+    Base.mightalias(dst, c.initial) && throw(ArgumentError("buffer aliases cell.initial"))
+    copyto!(dst, c.initial)
+    for k in 1:p
+        op = c.ops[k]
+        if op.kind == Flip
+            i = op.sites[1]
+            dst[i] = !dst[i]
+        end
+    end
+    return dst
+end
+state_at(c::Cell, p::Integer) = state_at!(similar(c.initial), c, p)
+
+"""Average occupancy at a thermal boundary, or the projector midpoint."""
+density(c::Cell{Thermal}) = count(c.initial) / c.L
+density(c::Cell{Projector}) = count(state_at(c, c.M÷2)) / c.L
+
+"""
+Open-edge local energy for equal-amplitude trial states. Its expectation is
+S − Z_(K+1)/Z_K, the Rayleigh quotient at even full length K.
+"""
+function boundary_energy(c::Cell{Projector})
+    model = c.model
+    x = c.initial
+    e = -c.L*(model.Ω/2) - model.δ*count(x)
+    for j in 2:c.L
+        x[j] || continue
+        for i in 1:j-1
+            x[i] && (e += model.V[i,j])
+        end
+    end
+    return e
+end
+
+"""Materialized snapshot for inspecting a time slice. Edits do not change the chain."""
+struct CellSlice
+    kind::OperatorKind
+    sites::NTuple{2,Int}
     in_stat::Vector{Bool}
     out_stat::Vector{Bool}
     value::Float64
 end
+function Base.getproperty(s::CellSlice, key::Symbol)
+    key === :type && return ("0,0","1,a","-1,a","1,b")[Int(getfield(s,:kind))+1]
+    return getfield(s, key)
+end
+Base.propertynames(::CellSlice, private::Bool=false) = (fieldnames(CellSlice)..., :type)
 
-function calculate_value(slice::CellSlice, Ω::Float64, Wbond::Vector{Matrix{Float64}})::Float64
-    value = 1.
-    if slice.type == "0,0"
-        i, j = slice.sites
-        if i != j; error("sites error") end
-        if slice.in_stat[i] != slice.out_stat[i]; error("evolution error") end
-        value = 1.
-    elseif slice.type == "-1,a"
-        i, j = slice.sites
-        if i != j; error("sites error") end
-        if slice.in_stat[i] == slice.out_stat[i]; error("evolution error") end
-        value = Ω/2
-    elseif slice.type == "1,a"
-        i, j = slice.sites
-        if i != j; error("sites error") end
-        if slice.in_stat[i] != slice.out_stat[i]; error("evolution error") end
-        value = Ω/2
-    elseif slice.type == "1,b"
-        i, j = slice.sites
-        if i == j; error("sites error") end
-        if slice.in_stat[i] != slice.out_stat[i]; error("evolution error") end
-        if slice.in_stat[j] != slice.out_stat[j]; error("evolution error") end
-        if slice.in_stat[i] == 0 && slice.out_stat[j] == 0; value = Wbond[1][i, j]; 
-        elseif slice.in_stat[i] == 0 && slice.out_stat[j] == 1; value = Wbond[2][i, j]; 
-        elseif slice.in_stat[i] == 1 && slice.out_stat[j] == 0; value = Wbond[3][i, j]; 
-        elseif slice.in_stat[i] == 1 && slice.out_stat[j] == 1; value = Wbond[4][i, j]; 
-        else error("unknown state") end
-    else
-        error("unknown operator type.")
+@inline function weight(model, op, x)
+    op.kind == Padding && return 1.0
+    is_endpoint(op) && return model.Ω/2
+    i,j = op.sites
+    return model.weights[i,j][1+code(x,i,j)]
+end
+function snapshot(c::Cell, p, before)
+    op = c.ops[p]
+    after = copy(before)
+    i = op.sites[1]
+    op.kind == Flip && (after[i] = !after[i])
+    return CellSlice(op.kind, op.sites, before, after, weight(c.model, op, before))
+end
+Base.getindex(c::Cell, p::Int) = snapshot(c, p, state_at(c, p-1))
+function snapshots(c::Cell, r::UnitRange{Int})
+    isempty(r) && return CellSlice[]
+    checkbounds(c.ops, r)
+    x = state_at(c, first(r)-1)
+    result = CellSlice[]
+    sizehint!(result, length(r))
+    for p in r
+        s = snapshot(c, p, x)
+        push!(result, s)
+        x = copy(s.out_stat)
     end
-    return value
+    return result
+end
+Base.getindex(c::Cell, r::UnitRange{Int}) = snapshots(c, r)
+function Base.show(io::IO, c::Cell)
+    print(io, "Cell(", c.type, ", L=", c.L, ", M=", c.M, ", n=", c.n, ")")
 end
 
-function update_value!(slice::CellSlice, Ω::Float64, Wbond::Vector{Matrix{Float64}})
-    slice.value = calculate_value(slice, Ω, Wbond)
-end
-
-function value(slice::CellSlice)::Float64
-    return slice.value
-end
-
-function flip!(slice::CellSlice, i::Int64, Ω::Float64, Wbond::Vector{Matrix{Float64}})::CellSlice
-    slice.in_stat[i] = flip(slice.in_stat[i])
-    slice.out_stat[i] = flip(slice.out_stat[i])
-    update_value!(slice, Ω, Wbond)
-    return slice
-end
-
-function flip(slice::CellSlice, i::Int64, Ω::Float64, Wbond::Vector{Matrix{Float64}})::CellSlice
-    slice_copy = deepcopy(slice)
-    slice_copy.in_stat[i] = flip(slice_copy.in_stat[i])
-    slice_copy.out_stat[i] = flip(slice_copy.out_stat[i])
-    update_value!(slice_copy, Ω, Wbond)
-    return slice_copy
-end
-
-function off_diagonal_operator_flip!(slice::CellSlice, i::Int64, side::String)::CellSlice
-    if slice.type == "1,a"
-        slice.type = "-1,a"
-        if side == "left"
-            slice.in_stat[i] = flip(slice.in_stat[i])
-        elseif side == "right"
-            slice.out_stat[i] = flip(slice.out_stat[i])
-        else
-            error("side can only be left or right.")
-        end
-    elseif slice.type == "-1,a"
-        slice.type = "1,a"
-        if side == "left"
-            slice.in_stat[i] = flip(slice.in_stat[i])
-        elseif side == "right"
-            slice.out_stat[i] = flip(slice.out_stat[i])
-        else
-            error("side can only be left or right.")
-        end
-    else
-        error("this function only acts on off-diagonal operator.")
+"""Check legal events, positive weights, operator counts and imaginary-time closure."""
+function check(c::Cell)
+    thermal = c.boundary isa Thermal
+    length(c.initial) == c.L && c.M > 0 || error("invalid configuration dimensions")
+    !thermal && isodd(c.M) && error("odd projector length")
+    x = copy(c.initial)
+    n = 0
+    for (p, op) in enumerate(c.ops)
+        i,j = op.sites
+        1 <= i <= j <= c.L && (i < j) == (op.kind == Bond) || error("invalid sites at $p")
+        !thermal && op.kind == Padding && error("padding in projector at $p")
+        w = weight(c.model, op, x)
+        isfinite(w) && w > 0 || error("invalid matrix element at $p")
+        op.kind == Flip && (x[i] = !x[i])
+        n += thermal ? op.kind != Padding : op.kind == Site
     end
-    return slice
-end
-
-
-@inline flip(x::Int64)::Int64 = 1-x
-@inline flip(x::Int8)::Int8 = Int8(1)-x
-@inline flip(x::Bool)::Bool = !x
-
-mutable struct Cell
-    type::String
-    M::Int64
-    L::Int64
-    # number of non-identitys for finite-T and 
-    # number of identitys for zero-T
-    n::Int64
-    slices::Vector{CellSlice}
-end
-
-function Base.getindex(cell::Cell, i::Int)::CellSlice
-    return cell.slices[i]
-end
-
-function Base.getindex(cell::Cell, ii::UnitRange{Int64})::Vector{CellSlice}
-    return cell.slices[ii]
-end
-
-function Base.setindex!(cell::Cell, slice::CellSlice, i::Int64)
-    cell.slices[i] = slice
-end
-
-function Base.lastindex(cell::Cell)::Int64
-    return cell.M
-end
-
-function check(cell::Cell)::String
-    if cell.type == "finite-T"
-        if cell.M != length(cell.slices); error("time steps dismatch") end
-        if cell.L != length(cell.slices[1].in_stat); error("space dimensions dismatch") end
-        m = 0
-        for i in 1:cell.M
-            if cell.slices[i].type == "0,0"
-                m += 1
-            end
-            if i != 1 && i != cell.M
-                if cell.slices[i].out_stat != cell.slices[i+1].in_stat; error("state propagates improperly at $(i)") end
-            end
-        end
-        if cell.n != cell.M - m; error("number of non-identities may be wrong") end
-        if cell.slices[1].in_stat != cell.slices[cell.M].out_stat; error("pbc in time direction broken") end
-        return "all proper"
-    elseif cell.type == "zero-T"
-        return "Not implemented yet."
-    else
-        error("unknown cell type")
-    end
-end
-
-function t2s(q1::Bool, q2::Bool)::Int8
-    if q1 == 0 && q2 == 0; return 1;
-    elseif q1 == 0 && q2 == 1; return 2;
-    elseif q1 == 1 && q2 == 0; return 3;
-    elseif q1 == 1 && q2 == 1; return 4;
-    else error("unexpected state") end
-end
-
-
-function finiteT_randomCell(M::Int64, lattice::Lattice, Ω::Float64, Wbond::Vector{Matrix{Float64}})::Cell
-    L = lattice.L
-    state = Bool.(rand(0:1, L))
-    randcell = Cell("finite-T", M, L, 0, [])
-    for _ in 1:M
-        oper_type = ["0,0","1,a","1,b"][rand(1:3)]
-        if oper_type == "0,0"
-            current_slice = CellSlice(oper_type, [1,1], deepcopy(state), deepcopy(state), 1.)
-            push!(randcell.slices, current_slice)
-        elseif oper_type == "1,a"
-            loc = rand(1:L)
-            current_slice = CellSlice(oper_type, [loc,loc], deepcopy(state), deepcopy(state), Ω/2)
-            push!(randcell.slices, current_slice)
-            randcell.n += 1
-        else
-            loc1, loc2 = uniform_sample_bond(lattice)
-            val = Wbond[t2s(state[loc1], state[loc2])][loc1, loc2]
-            current_slice = CellSlice(oper_type, [loc1,loc2], deepcopy(state), deepcopy(state), val)
-            push!(randcell.slices, current_slice)
-            randcell.n += 1
-        end
-    end
-    check(randcell)
-    return randcell
-end
-
-function randomEmptyCell(M::Int64, lattice::Lattice)::Cell
-    L = lattice.L
-    state = Bool.(rand(0:1, L))
-    randemptycell = Cell("finite-T", M, L, 0, [])
-    for _ in 1:M
-        push!(randemptycell.slices, CellSlice("0,0", [1,1], deepcopy(state), deepcopy(state), 1.))
-    end
-    check(randemptycell)
-    return randemptycell
-end
-
-function zeroT_randomCell(M::Int64, lattice::Lattice, Ω::Float64, Wbond::Vector{Matrix{Float64}})::Cell
-    @assert M%2 == 0 "In zero T simulation, M must be an even number."
-    L = lattice.L
-    state = Bool.(rand(0:1, L))
-    randcell = Cell("zero-T", M, L, 0, [])
-    for _ in 1:M
-        oper_type = ["1,a","1,b"][rand(1:2)]
-        if oper_type == "1,a"
-            loc = rand(1:L)
-            current_slice = CellSlice(oper_type, [loc,loc], deepcopy(state), deepcopy(state), Ω/2)
-            push!(randcell.slices, current_slice)
-            randcell.n += 1
-        else
-            loc1, loc2 = uniform_sample_bond(lattice)
-            val = Wbond[t2s(state[loc1], state[loc2])][loc1, loc2]
-            current_slice = CellSlice(oper_type, [loc1,loc2], deepcopy(state), deepcopy(state), val)
-            push!(randcell.slices, current_slice)
-        end
-    end
-    return randcell
-end
-
-function Base.show(io::IO, ::MIME"text/plain", cell::Cell)
-    println(io, "cell.type = $(cell.type), cell.M = $(cell.M), cell.L = $(cell.L)")
-    for i in 1:cell.M
-        print(io, "slices[$(i)]: ")
-        print(io, "type = $(lpad(cell[i].type, 4)), sites = $(cell[i].sites), value = $(cell[i].value), ")
-        print(io, "in_stat = $(cell[i].in_stat), ")
-        println(io, "out_stat = $(cell[i].out_stat)")
-    end
+    thermal && x != c.initial && error("world lines do not close")
+    n == c.n || error("operator count is inconsistent")
+    return "all proper"
 end

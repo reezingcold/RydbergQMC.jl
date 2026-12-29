@@ -1,57 +1,25 @@
-include("src/ZeroTemperatureSSE.jl")
-using PyPlot
-using PyFormattedStrings
-using Random
-using LinearAlgebra
-Random.seed!(114514)
+include(joinpath(@__DIR__, "..", "src", "ZeroTemperatureSSE.jl"))
+include(joinpath(@__DIR__, "report.jl"))
+using .ExampleReporting, Random
 
-L = 11
-
-x, y = 2., 1.4
-C₆, d = 1000., 2.
-V = C₆/d^6
-@show Ω = V/y^6
-δ = x * Ω
-lattice = rydberg_chain_obc(L, V)
-ϵ = 0.001
-M = 700
-M *= 2
-Niter = 80000
-
-# about 3s
-@time begin
-H = Hamiltonian(lattice, Ω, δ)
-eigsys = eigen(H)
-ground_energy = eigsys.values[1]
+function zero_example(seed=114514)
+    lat = rydberg_chain_obc(11, 15.625)
+    Ω = 15.625 / 1.4^6
+    model = SSEModel(lat; Ω, δ=2Ω, ϵ=0.001)
+    K = 1_400  # full length, K/2 powers on each side
+    params = (M=K, warmup=8_000, Niter=72_000)
+    data = zero_temperature_sse(model, params, (site_identity_count,density,boundary_energy);
+                                rng=Xoshiro(seed))
+    counts = @view data[:,1]
+    energy(m) = projector_energy(model, K, m)  # transform a count MEAN
+    ref = exact_energy(lat, Ω, model.δ)
+    println("Full length K = ", K, "   ground-state ED = ", ref)
+    report("Count energy", block_stats(counts; blocksize=1000, transform=energy))
+    report("Midpoint density", block_stats(@view(data[:,2]); blocksize=1000))
+    report("Edge energy", block_stats(@view(data[:,3]); blocksize=1000))
+    if "--plot" in ARGS || "--csv" in ARGS
+        save_trace("zeroT", counts, energy, ref, 250)
+    end
 end
 
-C = sum(construct_Cmat(lattice, δ, ϵ))
-
-function q(cell::Cell)::Float64
-    return cell.n+1
-end
-
-# about 5min
-@time mc_result = zero_temperature_sse(
-    lattice, 
-    (Ω=Ω, δ=δ, ϵ=ϵ), 
-    (M=M, Niter=Niter), 
-    q
-)
-
-function energy(x::Int64)::Float64
-    aver_q = sum(mc_result[1:x])/x
-    return (-L * (M+1) * Ω/2)/aver_q + C + Ω/2 * L
-end
-
-# about 4s
-@time begin
-plt.scatter(collect(1:Niter), energy.(collect(1:Niter)), marker=".", s=4)
-# plt.scatter(collect(1:Niter), mc_result, marker=".", s=4)
-plt.plot([1, Niter], [ground_energy, ground_energy], color="orangered")
-
-plt.xlabel("#sample")
-plt.ylabel("energy")
-plt.savefig(f"mc0_nbar_x{x}_y{y}_M{M}_ϵ{ϵ}.png", dpi=300)
-plt.close()
-end
+abspath(PROGRAM_FILE) == (@__FILE__) && zero_example()
