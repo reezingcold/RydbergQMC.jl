@@ -6,22 +6,11 @@
 
 RydbergQMC.jl simulates Rydberg atom arrays using stochastic series expansion (SSE) quantum Monte Carlo with line-cluster updates. Use finite-temperature SSE for thermal averages or projector SSE for ground-state observables. The package supports open chains, open rectangular arrays, and custom pair interactions.
 
-### Local installation
+### Installation
 
 Use Julia 1.10 or later in the 1.x series. The package and examples use only Julia standard libraries. The examples below were tested with Julia 1.13.0.
 
-**To run the examples or edit the source**, clone the repository with Git and run the following commands in a terminal. If you already have a copy, open the directory containing `Project.toml` and run just the two Julia commands.
-
-```sh
-git clone https://github.com/reezingcold/RydbergQMC.jl.git RydbergQMC
-cd RydbergQMC
-julia --project=. -e 'using Pkg; Pkg.instantiate(); using RydbergQMC; println(pathof(RydbergQMC))'
-julia --project=. -e 'using Pkg; Pkg.test()'
-```
-
-The first Julia command prepares the project and prints the path to `src/RydbergQMC.jl`. The second runs the test suite. Use `--project=.` from the repository root to keep using this checkout.
-
-**To use the package in another Julia project**, start `julia --project=.` in that project's directory and run the following in the Julia REPL.
+Run the following in the Julia REPL to install RydbergQMC.jl in the active environment.
 
 ```julia
 using Pkg
@@ -29,11 +18,9 @@ Pkg.add(url="https://github.com/reezingcold/RydbergQMC.jl.git")
 using RydbergQMC
 ```
 
-To work against a local checkout, replace the `Pkg.add` line with `Pkg.develop(path="../RydbergQMC")`. Adjust the path if the two projects are in different parent directories.
-
 ### First calculation
 
-From the repository root, start `julia --project=.` and paste this example. It compares the total energy of a seven-atom open chain with exact diagonalization (ED) at two temperatures. The second argument of `rydberg_chain_obc` is the nearest-neighbor interaction energy. All pairs interact with a $1/r^6$ dependence.
+Run this example in the same Julia session. It compares the total energy of a seven-atom open chain with exact diagonalization (ED) at two temperatures. The second argument of `rydberg_chain_obc` is the nearest-neighbor interaction energy. All pairs interact with a $1/r^6$ dependence.
 
 ```julia
 using RydbergQMC, Random
@@ -63,6 +50,8 @@ The ED energies are approximately **−7.86930** at $\beta=2$ and **−8.22376**
 
 ### Examples and validation
 
+If you have a local copy of the repository, run these scripts from its root directory.
+
 ```sh
 julia --project=. examples/finiteT_example.jl --plot --csv
 julia --project=. examples/zeroT_example.jl --plot --csv
@@ -83,22 +72,11 @@ The chain examples write an SVG plot and a CSV count trace to `results/`. Omit b
 
 RydbergQMC.jl 用随机级数展开（SSE）量子蒙特卡洛方法模拟 Rydberg 原子阵列，采用线团簇更新。有限温度 SSE 用于计算热平衡平均值，零温投影 SSE 用于计算基态观测量。支持一维开链、二维开边界矩形阵列和自定义原子对相互作用。
 
-### 本地安装
+### 安装
 
 请使用 Julia 1.x 系列中的 1.10 或更高版本。程序包和示例只依赖 Julia 标准库。下面的示例已在 Julia 1.13.0 上测试。
 
-**运行示例或修改源码时**，在终端用 Git 克隆仓库并执行以下命令。如果已有本地副本，直接进入含 `Project.toml` 的项目根目录，执行最后两条 Julia 命令即可。
-
-```sh
-git clone https://github.com/reezingcold/RydbergQMC.jl.git RydbergQMC
-cd RydbergQMC
-julia --project=. -e 'using Pkg; Pkg.instantiate(); using RydbergQMC; println(pathof(RydbergQMC))'
-julia --project=. -e 'using Pkg; Pkg.test()'
-```
-
-第一条 Julia 命令会准备项目环境，并打印 `src/RydbergQMC.jl` 的路径。第二条运行测试套件。之后在仓库根目录使用 `--project=.` 即可加载这份本地代码。
-
-**在另一个 Julia 项目中使用时**，进入那个项目的目录，执行 `julia --project=.`，然后在 Julia 交互环境中运行以下代码。
+在 Julia 交互环境中运行以下代码，将 RydbergQMC.jl 安装到当前环境。
 
 ```julia
 using Pkg
@@ -106,11 +84,9 @@ Pkg.add(url="https://github.com/reezingcold/RydbergQMC.jl.git")
 using RydbergQMC
 ```
 
-如果希望另一个项目直接使用你正在修改的本地源码，把 `Pkg.add` 那一行换成 `Pkg.develop(path="../RydbergQMC")`。这里假设两个项目在同一父目录下，实际使用时请按目录位置调整路径。
-
 ### 第一次计算
 
-在仓库根目录执行 `julia --project=.`，粘贴以下代码。这个例子计算 7 个原子的开链在有限温度和零温下的总能量，并与精确对角化（ED）比较。`rydberg_chain_obc` 的第二个参数是最近邻相互作用能量，所有原子对的相互作用都按 $1/r^6$ 衰减。
+安装后，在同一个 Julia 会话中运行以下代码。这个例子计算 7 个原子的开链在有限温度和零温下的总能量，并与精确对角化（ED）比较。`rydberg_chain_obc` 的第二个参数是最近邻相互作用能量，所有原子对的相互作用都按 $1/r^6$ 衰减。
 
 ```julia
 using RydbergQMC, Random
@@ -139,6 +115,8 @@ ED 给出的有限温度内能（$\beta=2$）约为 **−7.86930**，基态能�
 | 零温投影 | 整条投影串的长度，必须为正偶数 | 将 `M` 加倍，分别检查能量、密度和关联是否稳定。占据数在投影串中点测量。 |
 
 ### 示例与验证
+
+如果已有仓库的本地副本，可在仓库根目录运行以下示例脚本。
 
 ```sh
 julia --project=. examples/finiteT_example.jl --plot --csv
