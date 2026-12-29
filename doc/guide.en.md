@@ -23,7 +23,7 @@ In the occupation basis the Hamiltonian is
 
 $$
 H=\frac{\Omega}{2}\sum_i\sigma_i^x-\delta\sum_i n_i+
-  \sum_{i<j} V_{ij}n_i n_j,\qquad n_i\in\{0,1\}.
+  \sum_{i\textless j} V_{ij}n_i n_j,\qquad n_i\in\{0,1\}.
 $$
 
 The ED matrix uses the positive transverse term. SSE performs the sign rotation of Eq. (13) in [Merali et al., arXiv:2107.00766v3](https://arxiv.org/abs/2107.00766v3). It leaves the spectrum and occupations invariant. An observable involving transverse components must be rotated consistently. Set the lattice spacing to one and use a common energy unit for Ω, δ and V. β has reciprocal energy units.
