@@ -19,7 +19,8 @@ uses a delete-one-block jackknife, including the transform in every replicate.
 For example, use `transform=m -> S - K*a/m` for the projector count estimator.
 A nonfinite transform, including division by a zero leave-out mean, is an error.
 
-The raw observable's `tau_int` is estimated in saved sample intervals as
+`std` is the sample standard deviation of the untransformed retained trace,
+with denominator `used - 1`. The raw observable's `tau_int` is estimated in saved sample intervals as
 `blocksize * var(block_means) / (2 * var(retained_samples))`. Independent
 samples have a limiting value of 0.5. The effective sample count `ess` is
 `used / (2 * tau_int)` and can exceed `used` for anticorrelated data. Constant
@@ -29,7 +30,7 @@ sizes for stable errors while retaining many blocks.
 """
 function block_stats(samples::AbstractVector{<:Real};
                      blocksize::Integer=isqrt(length(samples)), transform=identity)
-    1 <= blocksize <= length(samples) ÷ 2 ||
+    !(blocksize isa Bool) && 1 <= blocksize <= length(samples) ÷ 2 ||
         throw(ArgumentError("require a positive blocksize and at least two complete blocks"))
     all(isfinite, samples) || throw(ArgumentError("samples must be finite"))
     b = Int(blocksize)
@@ -53,8 +54,7 @@ function block_stats(samples::AbstractVector{<:Real};
     rawvar = sum(x -> abs2((Float64(x) - origin) - center), retained) / (used - 1)
     blockvar = sum(s -> abs2(s/b - center), sums) / (nblocks - 1)
     isfinite(rawvar) && isfinite(blockvar) || throw(ArgumentError("sample variance exceeds Float64 range"))
-    tau_int = iszero(rawvar) ? NaN : b * blockvar / (2 * rawvar)
-    ess = tau_int > 0 ? used / (2 * tau_int) : NaN
+    tau_int, ess = block_diagnostics(rawvar, blockvar, used, b)
 
     # Reuse the block sums as storage for the centered jackknife replicates.
     for j in eachindex(sums)
@@ -64,7 +64,13 @@ function block_stats(samples::AbstractVector{<:Real};
     jkmean = sum(sums) / nblocks
     stderr = sqrt((nblocks - 1) / nblocks * sum(y -> abs2(y - jkmean), sums))
     isfinite(stderr) || throw(ArgumentError("jackknife error exceeds Float64 range"))
-    return (; estimate, stderr, nblocks, blocksize=b, used, discarded, tau_int, ess)
+    return (; estimate, stderr, nblocks, blocksize=b, used, discarded, tau_int, ess, std=sqrt(rawvar))
+end
+
+function block_diagnostics(rawvar, blockvar, used, b)
+    tau_int = iszero(rawvar) ? NaN : b * blockvar / (2 * rawvar)
+    ess = tau_int > 0 ? used / (2 * tau_int) : NaN
+    return tau_int, ess
 end
 
 """

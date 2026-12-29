@@ -1,8 +1,8 @@
 # RydbergQMC.jl 函数手册
 
-[English](functions_en.md) · [可运行示例](#quickstart) · [一维链教程](example_cn.md) · [S₂ 专题](entropy_cn.md) · [项目主页](../README.md)
+[English](functions_en.md) · [可运行示例](#quickstart) · [一维链教程](example_cn.md) · [观测专题](observations_cn.md) · [S₂ 专题](entropy_cn.md) · [项目主页](../README.md)
 
-常规计算从 [`SSEModel`](#api-ssemodel) 开始。测量能量用 [有限温度](#api-finite-temperature-sse) 或 [零温投影](#api-zero-temperature-sse)，测量局域激发用 [`state_at!`](#api-state-at-mut)，计算熵用 [`renyi2_entropy`](#renyi)。要从头跟着做，可先跑下面的四格点例子。
+常规计算从 [`SSEModel`](#api-ssemodel) 开始。测量能量用 [有限温度](#api-finite-temperature-sse) 或 [零温投影](#api-zero-temperature-sse)，测量局域激发用 [`occupation_observables`](#api-occupation-observables)，计算熵用 [`renyi2_entropy`](#renyi)。要从头跟着做，可先跑下面的四格点例子。
 
 <a id="index"></a>
 
@@ -14,7 +14,7 @@
 | [模型与权重](#model) | [`SSEModel`](#api-ssemodel) · [`construct_Cmat`](#api-construct-cmat) · [`construct_Wbond`](#api-construct-wbond) |
 | [运行一条蒙卡链](#sample) | [`finite_temperature_sse`](#api-finite-temperature-sse) · [`zero_temperature_sse`](#api-zero-temperature-sse) |
 | [逐步推进采样器](#step) | [`thermal_sampler`](#api-thermal-sampler) · [`projector_sampler`](#api-projector-sampler) · [`sweep!`](#api-sweep-mut) |
-| [组态与观测量](#obs) | [`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell) |
+| [组态与观测量](#obs) | [`occupation_observables`](#api-occupation-observables) · [`n`](#api-n) · [`n_i`](#api-n-i) · [`n_in_j`](#api-n-in-j) · [`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell) |
 | [从计数估计能量](#energy) | [`finite_energy`](#api-finite-energy) · [`projector_energy`](#api-projector-energy) |
 | [统计误差与自相关](#stats) | [`block_stats`](#api-block-stats) · [`autocorrelation`](#api-autocorrelation) |
 | [精确对角化](#ed) | [`Hamiltonian`](#api-hamiltonian) · [`exact_energy`](#api-exact-energy) |
@@ -28,7 +28,7 @@
 **脚本附录**<br>
 [示例脚本](#examples) · [基准与验证脚本](#bench)
 
-手册覆盖 `src/` 中的 155 个具名函数和方法定义、15 个结构体，以及 `examples/` 和 `benchmark/` 中的 18 个脚本函数。重载共享参数说明，每种签名都链接到对应定义。函数名中的 `!` 通常表示原地修改。签名中 `;` 后面是关键字参数，`where F` 等标注是 Julia 的类型参数，调用时由 Julia 推断。
+手册覆盖 `src/` 中的 175 个具名函数和方法定义、18 个结构体，以及 `examples/` 和 `benchmark/` 中的 26 个脚本函数。重载共享参数说明，每种签名都链接到对应定义。函数名中的 `!` 通常表示原地修改。签名中 `;` 后面是关键字参数，`where F` 等标注是 Julia 的类型参数，调用时由 Julia 推断。
 
 ## 记号与计数约定
 
@@ -87,27 +87,16 @@ edge = block_stats(z[:, 2]; blocksize=100)
 
 ### 局域激发数与连通关联函数
 
-逐次读取投影中点，累积 `n[i] = ⟨nᵢ⟩` 和 `C[i,j] = ⟨nᵢnⱼ⟩ − ⟨nᵢ⟩⟨nⱼ⟩`。缓冲区 `x` 每轮都会被覆盖。最后利用 `nᵢ² = nᵢ` 检查对角元。
+`occupation_observables` 每轮只读取一次中点。`:stats` 逐项累积均值与方差，不保留全部矩阵。`stderr.n_in_j` 对应原始乘积，连通量的标准误要对各个矩同步删块，详见[完整脚本](../examples/observations.jl)。
 
 ```julia
-let s = projector_sampler(model, 192; rng=Xoshiro(19))
-    x = Vector{Bool}(undef, model.L)
-    n = zeros(model.L)
-    nn = zeros(model.L, model.L)
-    for _ in 1:500
-        sweep!(s)
-    end
-    for _ in 1:4000
-        c = sweep!(s)
-        state_at!(x, c, c.M ÷ 2)
-        n .+= x
-        nn .+= x .* transpose(x)
-    end
-    n ./= 4000
-    C = nn ./ 4000 .- n .* transpose(n)
-    @show n C[1, 3]
-    @assert C[1, 1] ≈ n[1] * (1 - n[1])
-end
+r0 = zero_temperature_sse(model, (M=192, warmup=500, Niter=4000),
+                          occupation_observables; rng=Xoshiro(19),
+                          output=:stats, blocksize=100)
+rho = r0.mean.n_i
+C = r0.mean.n_in_j .- rho * rho'
+@show rho C[1, 3] r0.std.n_i[1] r0.stderr.n_i[1] r0.tau_int.n_i[1]
+@assert C[1, 1] ≈ rho[1] * (1 - rho[1])
 ```
 
 ### 用模型计算 S₂
@@ -363,7 +352,17 @@ construct_Wbond(lat::Lattice, δ::Real, C::AbstractMatrix)
 
 [↑ 目录](#index) · [English](functions_en.md#sample)
 
-每次调用运行一条链。`observe` 的每个回调提供一个标量。一次测量需要整个位串或矩阵时，可参考[逐步采样](#step)。多线程独立链需分别创建随机数生成器与可变缓存，预计算的只读模型可以共享。
+`output` 和 `blocksize` 是采样函数的关键字，写在分号后面。`observe` 返回的结构决定每个统计量的形状。独立链各用自己的随机数流和可变缓存。
+
+| `observe` | 原始样本 | `stats.mean` |
+| --- | --- | --- |
+| `n` | `Niter` | `Float64` |
+| `n_i` | `Niter × L` | `L` |
+| `n_in_j` | `Niter × L × L` | `L × L` |
+| `occupation_observables` | 以上三个字段 | `.n`、`.n_i`、`.n_in_j` |
+| `(density, c -> n_i(c,1))` | `Niter × 2` | `2` |
+
+`std` 是原始样本标准差，分母为 `used−1`。`stderr` 是块均值的样本标准差除以 `√nblocks`。`tau_int` 是按保留样本间隔计的积分自相关时间，`ess` 是有效样本数。常数序列后两项为 `NaN`。改变块长并检查误差是否稳定。
 
 <a id="api-finite-temperature-sse"></a>
 
@@ -395,25 +394,27 @@ finite_temperature_sse(
 | `params.Niter` | 必填正整数，热化和抽稀之后保留的测量行数。 |
 | `params.warmup` | 非负整数，开始测量前丢弃的 sweep 数，默认 0。 |
 | `params.thin` | 每保留一行前推进的 sweep 数，正整数，默认 1。总轮数为 `warmup + thin*Niter`。 |
-| `observe` | `f(c)` 返回可转换为 `Float64` 的标量。也可传非空的回调元组或向量，各回调按列顺序执行。 |
+| `observe` | 每次保留样本时调用一次 `f(c)`，可返回实标量、向量、矩阵或由这些组成的嵌套命名元组。形状、字段名及顺序必须固定。若直接传回调元组或向量，各回调都须返回标量。 |
 | `rng` | 随机数生成器，默认 `Random.default_rng()`。独立链可各用不同种子的 `Xoshiro`。 |
 | `initial` | 初始占据序列，长度为格点数，可转换为布尔向量。默认 `nothing`，随机初始化。 |
-| `kwargs` | 透传的关键字。格点形式也接受 `rng`、`initial`。两种形式都接受以下四个选项。 |
+| `kwargs` | 透传的关键字。格点形式也接受 `rng`、`initial`。两种形式都接受以下六个选项。 |
+| `output` | `:samples`（默认）保存完整样本，`:stats` 只保留在线统计，`:both` 返回同一条链的 `(; samples, stats)`。 |
+| `blocksize` | 统计模式下每个完整块的记录数，`nothing` 表示取 `isqrt(params.Niter)`。须为正整数，至少能分两块。`:samples` 忽略此选项。 |
 | `copy_cell` | 默认 `false`，回调借用当前组态。设为 `true` 时每条测量先复制可变状态，各观测共享这一份副本。 |
 | `check_every` | 一致性检查的间隔，单位为 sweep，含热化期。非负整数，默认 0 关闭。 |
 | `cutoff` | 有限温度下，热化后峰值阶数达到 `0.95M` 时用 `:warn` 提示、`:error` 报错或 `:ignore` 忽略。默认 `:warn`。投影采样不会触发此检查。 |
 | `return_info` | 默认 `false`。设为 `true` 时将数据和采样诊断一起返回。 |
 
 **返回值与副作用**<br>
-单个回调得到长度为 `Niter` 的向量，回调集合得到 `Niter × 观测数` 的矩阵。`return_info=true` 时，命名元组包含 `data`、`warmup`、`thin`、`sweeps`、`peak_count` 和 `near_cutoff`。峰值统计热化后所有轮次，含未保存的轮次。
+`:samples` 返回以 `Niter` 为第一维的 `Float64` 数组，命名元组逐字段保存。回调集合每个函数占一列。`:stats` 逐分量返回 `mean`、`std`、`stderr`、`tau_int`、`ess` 及整条链的 `nblocks`、`blocksize`、`used`、`discarded`。不完整尾块仅从统计中剔除。`return_info=true` 时所选结果放在 `data`，另有 `warmup`、`thin`、`sweeps`、`peak_count` 和 `near_cutoff`。峰值涵盖热化后的所有轮次。
 
-[`src/Sampling.jl · L69`](../src/Sampling.jl#L69) · [`src/Sampling.jl · L73`](../src/Sampling.jl#L73) · [English](functions_en.md#api-finite-temperature-sse) · [↑ 本节](#sample) · [↑ 目录](#index)
+[`src/Sampling.jl · L88`](../src/Sampling.jl#L88) · [`src/Sampling.jl · L92`](../src/Sampling.jl#L92) · [English](functions_en.md#api-finite-temperature-sse) · [↑ 本节](#sample) · [↑ 目录](#index)
 
 <a id="api-zero-temperature-sse"></a>
 
 ### `zero_temperature_sse`
 
-创建两端自由的投影采样器并运行一条链。中点占据可用 `density` 或 `state_at(c,c.M÷2)` 构造的标量回调测量。
+创建两端自由的投影采样器并运行一条链。用 `occupation_observables` 在投影中点同时测量密度、局域占据和两点乘积。
 
 ```text
 zero_temperature_sse(
@@ -437,19 +438,21 @@ zero_temperature_sse(
 | `params.Niter` | 必填正整数，热化和抽稀之后保留的测量行数。 |
 | `params.warmup` | 非负整数，开始测量前丢弃的 sweep 数，默认 0。 |
 | `params.thin` | 每保留一行前推进的 sweep 数，正整数，默认 1。总轮数为 `warmup + thin*Niter`。 |
-| `observe` | `f(c)` 返回可转换为 `Float64` 的标量。也可传非空的回调元组或向量，各回调按列顺序执行。 |
+| `observe` | 每次保留样本时调用一次 `f(c)`，可返回实标量、向量、矩阵或由这些组成的嵌套命名元组。形状、字段名及顺序必须固定。若直接传回调元组或向量，各回调都须返回标量。 |
 | `rng` | 随机数生成器，默认 `Random.default_rng()`。独立链可各用不同种子的 `Xoshiro`。 |
 | `initial` | 初始占据序列，长度为格点数，可转换为布尔向量。默认 `nothing`，随机初始化。 |
-| `kwargs` | 透传的关键字。格点形式也接受 `rng`、`initial`。两种形式都接受以下四个选项。 |
+| `kwargs` | 透传的关键字。格点形式也接受 `rng`、`initial`。两种形式都接受以下六个选项。 |
+| `output` | `:samples`（默认）保存完整样本，`:stats` 只保留在线统计，`:both` 返回同一条链的 `(; samples, stats)`。 |
+| `blocksize` | 统计模式下每个完整块的记录数，`nothing` 表示取 `isqrt(params.Niter)`。须为正整数，至少能分两块。`:samples` 忽略此选项。 |
 | `copy_cell` | 默认 `false`，回调借用当前组态。设为 `true` 时每条测量先复制可变状态，各观测共享这一份副本。 |
 | `check_every` | 一致性检查的间隔，单位为 sweep，含热化期。非负整数，默认 0 关闭。 |
 | `cutoff` | 有限温度下，热化后峰值阶数达到 `0.95M` 时用 `:warn` 提示、`:error` 报错或 `:ignore` 忽略。默认 `:warn`。投影采样不会触发此检查。 |
 | `return_info` | 默认 `false`。设为 `true` 时将数据和采样诊断一起返回。 |
 
 **返回值与副作用**<br>
-单个回调得到长度为 `Niter` 的向量，回调集合得到 `Niter × 观测数` 的矩阵。`return_info=true` 时，命名元组包含 `data`、`warmup`、`thin`、`sweeps`、`peak_count` 和 `near_cutoff`。峰值统计热化后所有轮次，含未保存的轮次。
+`:samples` 返回以 `Niter` 为第一维的 `Float64` 数组，命名元组逐字段保存。回调集合每个函数占一列。`:stats` 逐分量返回 `mean`、`std`、`stderr`、`tau_int`、`ess` 及整条链的 `nblocks`、`blocksize`、`used`、`discarded`。不完整尾块仅从统计中剔除。`return_info=true` 时所选结果放在 `data`，另有 `warmup`、`thin`、`sweeps`、`peak_count` 和 `near_cutoff`。峰值涵盖热化后的所有轮次。
 
-[`src/Sampling.jl · L89`](../src/Sampling.jl#L89) · [`src/Sampling.jl · L93`](../src/Sampling.jl#L93) · [English](functions_en.md#api-zero-temperature-sse) · [↑ 本节](#sample) · [↑ 目录](#index)
+[`src/Sampling.jl · L110`](../src/Sampling.jl#L110) · [`src/Sampling.jl · L114`](../src/Sampling.jl#L114) · [English](functions_en.md#api-zero-temperature-sse) · [↑ 本节](#sample) · [↑ 目录](#index)
 
 <a id="step"></a>
 
@@ -533,9 +536,90 @@ sweep!(s::Sampler)
 
 [↑ 目录](#index) · [English](functions_en.md#obs)
 
-[`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell)
+[`occupation_observables`](#api-occupation-observables) · [`n`](#api-n) · [`n_i`](#api-n-i) · [`n_in_j`](#api-n-in-j) · [`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell)
 
-`density(c)` 返回空间平均值。单格点用 `state_at(c,p)[i]`。投影中点取 `p=c.M÷2`，有限温度的初态取 `p=0`。
+`density(c)` 返回空间平均值。单格点用 `n_i(c,i)`。指定其他时间片用 `state_at(c,p)[i]`。投影中点取 `p=c.M÷2`，有限温度的初态取 `p=0`。
+
+<a id="api-occupation-observables"></a>
+
+### `occupation_observables`
+
+只读取一次热边界或投影中点的状态，同时测量密度、局域占据和两点占据乘积。
+
+```text
+occupation_observables(c::Cell)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `c` | 当前热组态或投影组态。直接调用时会创建独立的占据快照，直接作为采样回调时内部复用缓冲区。 |
+
+**返回值与副作用**<br>
+返回含 `n`、`n_i`、`n_in_j` 的命名元组。向量和惰性矩阵共享同一快照，均按只读处理。连通关联为 `⟨nᵢnⱼ⟩ − ⟨nᵢ⟩⟨nⱼ⟩`，其误差需对三项同步删块，示例见 `examples/observations.jl`。
+
+[`src/Observations.jl · L42`](../src/Observations.jl#L42) · [English](functions_en.md#api-occupation-observables) · [↑ 本节](#obs) · [↑ 目录](#index)
+
+<a id="api-n"></a>
+
+### `n`
+
+计算单个组态的空间平均激发密度，与 `density(c)` 等价。
+
+```text
+n(c::Cell)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `c` | 有限温度时读取 `c.initial`，零温投影时读取串中点 `c.M÷2` 的占据。 |
+
+**返回值与副作用**<br>
+返回激发格点数除以 `c.L`，范围为 0 到 1。字段 `c.n` 另用于记录算符数。
+
+[`src/Observations.jl · L2`](../src/Observations.jl#L2) · [English](functions_en.md#api-n) · [↑ 本节](#obs) · [↑ 目录](#index)
+
+<a id="api-n-i"></a>
+
+### `n_i`
+
+读取一次测量中所有格点或单个格点的激发占据。
+
+```text
+n_i(c::Cell)
+n_i(c::Cell, i::Integer)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `c` | 有限温度组态读取初态，投影组态读取串中点。 |
+| `i` | 单格点形式中的格点编号，范围为 `1:c.L`。 |
+
+**返回值与副作用**<br>
+直接调用 `n_i(c)` 返回独立的长度为 `c.L` 的 `Vector{Bool}` 快照。`n_i(c,i)` 返回相应的 `Bool`。将 `n_i` 直接用作采样回调时，内部会复用临时向量。
+
+[`src/Observations.jl · L8`](../src/Observations.jl#L8) · [`src/Observations.jl · L9`](../src/Observations.jl#L9) · [English](functions_en.md#api-n-i) · [↑ 本节](#obs) · [↑ 目录](#index)
+
+<a id="api-n-in-j"></a>
+
+### `n_in_j`
+
+测量等时占据乘积 `nᵢnⱼ`，可选择整张矩阵或一个格点对。
+
+```text
+n_in_j(c::Cell)
+n_in_j(c::Cell, i::Integer, j::Integer)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `c` | 测量热边界或投影中点占据的组态。 |
+| `i` | 单对形式中的第一个格点编号，范围为 `1:c.L`。 |
+| `j` | 单对形式中的第二个格点编号，范围为 `1:c.L`。允许 `j == i`。 |
+
+**返回值与副作用**<br>
+直接调用 `n_in_j(c)` 返回基于独立快照的只读惰性布尔矩阵，形状为 `c.L × c.L`。`n_in_j(c,i,j)` 只跟踪两个格点的翻转，返回一个 `Bool`。样本均值估计未连通关联 `⟨nᵢnⱼ⟩`。
+
+[`src/Observations.jl · L19`](../src/Observations.jl#L19) · [`src/Observations.jl · L20`](../src/Observations.jl#L20) · [English](functions_en.md#api-n-in-j) · [↑ 本节](#obs) · [↑ 目录](#index)
 
 <a id="api-density"></a>
 
@@ -751,9 +835,9 @@ block_stats(
 | `transform` | 默认 `identity`。将函数作用在整体均值及每次删块均值上，要求每次都返回有限实数。适合非线性的投影能量估计。 |
 
 **返回值与副作用**<br>
-返回 `estimate`、`stderr`、`nblocks`、`blocksize`、`used` 和 `discarded`。另有用原始序列估计的积分自相关时间 `tau_int` 与有效样本数 `ess=used/(2tau_int)`。常数序列这两项为 `NaN`。改变块长检查误差是否稳定。
+返回 `estimate`、`stderr`、`nblocks`、`blocksize`、`used` 和 `discarded`。`std` 为变换前完整块样本的标准差，分母为 `used−1`。另有用原始序列估计的积分自相关时间 `tau_int` 与有效样本数 `ess=used/(2tau_int)`。常数序列这两项为 `NaN`。改变块长检查误差是否稳定。
 
-[`src/Analysis.jl · L30`](../src/Analysis.jl#L30) · [English](functions_en.md#api-block-stats) · [↑ 本节](#stats) · [↑ 目录](#index)
+[`src/Analysis.jl · L31`](../src/Analysis.jl#L31) · [English](functions_en.md#api-block-stats) · [↑ 本节](#stats) · [↑ 目录](#index)
 
 <a id="api-autocorrelation"></a>
 
@@ -773,7 +857,7 @@ autocorrelation(samples::AbstractVector{<:Real}, maxlag::Integer)
 **返回值与副作用**<br>
 返回长度 `maxlag+1` 的向量，索引 `k+1` 对应延迟 `k`。非常数序列首项为 1，常数序列全部为 `NaN`。
 
-[`src/Analysis.jl · L78`](../src/Analysis.jl#L78) · [English](functions_en.md#api-autocorrelation) · [↑ 本节](#stats) · [↑ 目录](#index)
+[`src/Analysis.jl · L84`](../src/Analysis.jl#L84) · [English](functions_en.md#api-autocorrelation) · [↑ 本节](#stats) · [↑ 目录](#index)
 
 <a id="ed"></a>
 
@@ -1295,7 +1379,7 @@ Base.show(io::IO, c::Cell)
 
 [↑ 目录](#index) · [English](functions_en.md#storage)
 
-[`Proposal`](#fn-model-2) · [`AliasTable`](#fn-model-7) · [`Thermal`](#fn-cell-14) · [`Projector`](#fn-cell-17) · [`Sampler`](#fn-updates-3)
+[`Proposal`](#fn-model-2) · [`AliasTable`](#fn-model-7) · [`Thermal`](#fn-cell-14) · [`Projector`](#fn-cell-17) · [`Sampler`](#fn-updates-3) · [`OccupationPairs`](#fn-observations-12) · [`BlockMoments`](#fn-observations-74) · [`Measurement`](#fn-observations-103)
 
 [`Boundary`](../src/Cell.jl#L13) 是虚时间边界的抽象类型。`Thermal` 使算符串首尾相接，`Projector` 保留两个自由端点。空间边界由格点相互作用图决定。
 
@@ -1402,6 +1486,74 @@ Sampler(
 返回 `Sampler`。用 `thermal_sampler` 或 `projector_sampler` 初始化独立链更方便。
 
 [`src/Updates.jl · L3`](../src/Updates.jl#L3) · [English](functions_en.md#fn-updates-3) · [↑ 本节](#storage) · [↑ 目录](#index)
+
+<a id="fn-observations-12"></a>
+
+### `OccupationPairs` · 字段
+
+用一个占据向量表示对称的布尔外积，按需计算矩阵元素。
+
+```text
+OccupationPairs(occupations::Vector{Bool})
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `occupations` | 按格点编号排列的长度为 `L` 的 `Vector{Bool}`。直接引用此向量，使用矩阵期间应保持其内容不变。 |
+
+**对象与用法**<br>
+返回只读的 `L × L` 惰性矩阵 `OccupationPairs`。底层向量变化时，读出的元素随之变化。用 `Matrix(a)` 可保存独立的稠密矩阵。
+
+[`src/Observations.jl · L12`](../src/Observations.jl#L12) · [English](functions_en.md#fn-observations-12) · [↑ 本节](#storage) · [↑ 目录](#index)
+
+<a id="fn-observations-74"></a>
+
+### `BlockMoments` · 字段
+
+用固定大小的不可变记录保存单个标量分量的在线统计量，以首个样本为原点减少大偏移造成的精度损失。
+
+```text
+BlockMoments(
+    origin::Float64, mean::Float64, m2::Float64, partial::Float64, blockmean::Float64,
+    blockm2::Float64)
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `origin` | 首个样本值。空记录的所有字段均置零。 |
+| `mean` | 已纳入样本减去 `origin` 后的均值。 |
+| `m2` | 样本相对其均值的离差平方和。 |
+| `partial` | 当前未完成块内 `x − origin` 的累积和。 |
+| `blockmean` | 各完整块中 `x − origin` 的块均值的平均值。 |
+| `blockm2` | 完整块的块均值相对 `blockmean` 的离差平方和。 |
+
+**对象与用法**<br>
+返回 `BlockMoments`。样本序号和块长由调用方另行传入。
+
+[`src/Observations.jl · L74`](../src/Observations.jl#L74) · [English](functions_en.md#fn-observations-74) · [↑ 本节](#storage) · [↑ 目录](#index)
+
+<a id="fn-observations-103"></a>
+
+### `Measurement` · 字段
+
+为一个标量、向量或矩阵观测量保存样本、在线统计量或两者。命名元组中的各观测量单独存储。
+
+```text
+Measurement(
+    shape::NTuple{N, Int}, samples::Union{Nothing, Matrix{Float64}},
+    moments::Union{Nothing, Array{BlockMoments, N}})
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `shape` | 单次观测的维度元组。标量为 `()`，向量为 `(L,)`，矩阵为 `(L₁,L₂)`。 |
+| `samples` | `Float64` 矩阵，每行一次观测，每列一个按 Julia 列主序展开的分量。仅统计时为 `nothing`。 |
+| `moments` | 与 `shape` 同形的 `BlockMoments` 数组，标量使用零维数组。只保留样本时为 `nothing`。 |
+
+**对象与用法**<br>
+返回 `Measurement`。记录本身不可变，内部数组由采样循环原地填充。
+
+[`src/Observations.jl · L103`](../src/Observations.jl#L103) · [English](functions_en.md#fn-observations-103) · [↑ 本节](#storage) · [↑ 目录](#index)
 
 <a id="weights"></a>
 
@@ -1937,7 +2089,7 @@ line_sweep!(s, site)
 
 [↑ 目录](#index) · [English](functions_en.md#loop)
 
-[`sampling_int`](#fn-sampling-1) · [`make_output`](#fn-sampling-8) · [`measure!`](#fn-sampling-15) · [`run_chain`](#fn-sampling-26) · [`_checked_statistic`](#fn-analysis-2)
+[`sampling_int`](#fn-sampling-1) · [`run_chain`](#fn-sampling-8) · [`_checked_statistic`](#fn-analysis-2) · [`collect_measurements!`](#fn-sampling-39) · [`block_diagnostics`](#fn-analysis-70) · [`_occupation_slice`](#fn-observations-4) · [`Base.size`](#fn-observations-15) · [`Base.getindex`](#fn-observations-16) · [`_occupations`](#fn-observations-32) · [`prepare_observer`](#fn-observations-46) · [`accumulate_block`](#fn-observations-83) · [`make_output`](#fn-observations-109) · [`record_component!`](#fn-observations-122) · [`measure!`](#fn-observations-138) · [`sample_traces`](#fn-observations-159) · [`component_stats`](#fn-observations-164) · [`measurement_stats`](#fn-observations-174) · [`finish_output`](#fn-observations-187)
 
 <a id="fn-sampling-1"></a>
 
@@ -1963,50 +2115,6 @@ sampling_int(p, key, default, minimum)
 
 <a id="fn-sampling-8"></a>
 
-### `make_output`
-
-根据观测回调的数量预分配测量结果。
-
-```text
-make_output(observe, n)
-```
-
-| 参数 | 含义 |
-| --- | --- |
-| `observe` | 单个回调，或非空的回调元组、向量。 |
-| `n` | 保留的样本数。 |
-
-**返回值与副作用**<br>
-返回未初始化的 `Float64` 向量，或有 `n` 行、每个回调一列的矩阵。
-
-[`src/Sampling.jl · L8`](../src/Sampling.jl#L8) · [English](functions_en.md#fn-sampling-8) · [↑ 本节](#loop) · [↑ 目录](#index)
-
-<a id="fn-sampling-15"></a>
-
-### `measure!`
-
-在当前组态上调用观测函数，填入一条测量记录。
-
-```text
-measure!(dest::Vector, index, f::F, c) where F
-measure!(dest::Matrix, index, fs, c)
-```
-
-| 参数 | 含义 |
-| --- | --- |
-| `dest` | 单个回调用向量，多个回调用矩阵。 |
-| `index` | 写入的元素或行号，从 1 开始。 |
-| `f` | 向量形式下的单个标量回调。 |
-| `fs` | 矩阵形式下按列顺序排列的回调集合。 |
-| `c` | 传给所有回调的同一个组态，按只读处理。 |
-
-**返回值与副作用**<br>
-原地修改 `dest`，返回 `nothing`。
-
-[`src/Sampling.jl · L15`](../src/Sampling.jl#L15) · [`src/Sampling.jl · L19`](../src/Sampling.jl#L19) · [English](functions_en.md#fn-sampling-15) · [↑ 本节](#loop) · [↑ 目录](#index)
-
-<a id="fn-sampling-26"></a>
-
 ### `run_chain`
 
 从已有采样器的当前状态继续推进一条链，依次完成热化、抽稀、观测和诊断。
@@ -2015,7 +2123,7 @@ measure!(dest::Matrix, index, fs, c)
 run_chain(
     s, params, observe::F;
     copy_cell::Bool=false, check_every::Integer=0, cutoff::Symbol=:warn,
-    return_info::Bool=false) where F
+    return_info::Bool=false, output::Symbol=:samples, blocksize=nothing) where F
 ```
 
 | 参数 | 含义 |
@@ -2025,16 +2133,18 @@ run_chain(
 | `params.Niter` | 必填正整数，热化和抽稀之后保留的测量行数。 |
 | `params.warmup` | 非负整数，开始测量前丢弃的 sweep 数，默认 0。 |
 | `params.thin` | 每保留一行前推进的 sweep 数，正整数，默认 1。总轮数为 `warmup + thin*Niter`。 |
-| `observe` | `f(c)` 返回可转换为 `Float64` 的标量。也可传非空的回调元组或向量，各回调按列顺序执行。 |
+| `observe` | 每次保留样本时调用一次 `f(c)`，可返回实标量、向量、矩阵或由这些组成的嵌套命名元组。形状、字段名及顺序必须固定。若直接传回调元组或向量，各回调都须返回标量。 |
+| `output` | `:samples`（默认）保存完整样本，`:stats` 只保留在线统计，`:both` 返回同一条链的 `(; samples, stats)`。 |
+| `blocksize` | 统计模式下每个完整块的记录数，`nothing` 表示取 `isqrt(params.Niter)`。须为正整数，至少能分两块。`:samples` 忽略此选项。 |
 | `copy_cell` | 默认 `false`，回调借用当前组态。设为 `true` 时每条测量先复制可变状态，各观测共享这一份副本。 |
 | `check_every` | 一致性检查的间隔，单位为 sweep，含热化期。非负整数，默认 0 关闭。 |
 | `cutoff` | 有限温度下，热化后峰值阶数达到 `0.95M` 时用 `:warn` 提示、`:error` 报错或 `:ignore` 忽略。默认 `:warn`。投影采样不会触发此检查。 |
 | `return_info` | 默认 `false`。设为 `true` 时将数据和采样诊断一起返回。 |
 
 **返回值与副作用**<br>
-单个回调得到长度为 `Niter` 的向量，回调集合得到 `Niter × 观测数` 的矩阵。`return_info=true` 时，命名元组包含 `data`、`warmup`、`thin`、`sweeps`、`peak_count` 和 `near_cutoff`。峰值统计热化后所有轮次，含未保存的轮次。
+`:samples` 返回以 `Niter` 为第一维的 `Float64` 数组，命名元组逐字段保存。回调集合每个函数占一列。`:stats` 逐分量返回 `mean`、`std`、`stderr`、`tau_int`、`ess` 及整条链的 `nblocks`、`blocksize`、`used`、`discarded`。不完整尾块仅从统计中剔除。`return_info=true` 时所选结果放在 `data`，另有 `warmup`、`thin`、`sweeps`、`peak_count` 和 `near_cutoff`。峰值涵盖热化后的所有轮次。
 
-[`src/Sampling.jl · L26`](../src/Sampling.jl#L26) · [English](functions_en.md#fn-sampling-26) · [↑ 本节](#loop) · [↑ 目录](#index)
+[`src/Sampling.jl · L8`](../src/Sampling.jl#L8) · [English](functions_en.md#fn-sampling-8) · [↑ 本节](#loop) · [↑ 目录](#index)
 
 <a id="fn-analysis-2"></a>
 
@@ -2055,6 +2165,331 @@ _checked_statistic(transform, x)
 返回有限的 `Float64`，变换结果为非实数或非有限值时抛出异常。
 
 [`src/Analysis.jl · L2`](../src/Analysis.jl#L2) · [English](functions_en.md#fn-analysis-2) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-sampling-39"></a>
+
+### `collect_measurements!`
+
+执行热化和抽稀，首条保留记录决定输出布局。即使选择 `:both` 也只为每条记录调用一次观测回调。
+
+```text
+collect_measurements!(
+    s, observer::F, n, warmup, thin, total, copy_cell, check_every, output, b) where F
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `s` | 当前采样器，原地推进。 |
+| `observer` | `prepare_observer` 返回的单一可调用对象，接受当前组态。 |
+| `n` | 热化抽稀后要记录的样本数。 |
+| `warmup` | 开始记录前丢弃的扫描次数。 |
+| `thin` | 每次记录前推进的扫描次数。 |
+| `total` | 总扫描次数 `warmup + n*thin`。 |
+| `copy_cell` | 默认 `false`，回调借用当前组态。设为 `true` 时每条测量先复制可变状态，各观测共享这一份副本。 |
+| `check_every` | 一致性检查的间隔，单位为 sweep，含热化期。非负整数，默认 0 关闭。 |
+| `output` | `:samples`（默认）保存完整样本，`:stats` 只保留在线统计，`:both` 返回同一条链的 `(; samples, stats)`。 |
+| `b` | 只存样本时为 0。否则为已校验的块长。 |
+
+**返回值与副作用**<br>
+返回 `(结果, 峰值计数)`。首次测量前不调用回调。
+
+[`src/Sampling.jl · L39`](../src/Sampling.jl#L39) · [English](functions_en.md#fn-sampling-39) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-analysis-70"></a>
+
+### `block_diagnostics`
+
+从原始样本与块均值的方差估计积分自相关时间和有效样本数。
+
+```text
+block_diagnostics(rawvar, blockvar, used, b)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `rawvar` | 完整块中全部观测值的样本方差。 |
+| `blockvar` | 各个完整块的均值之间的样本方差。 |
+| `used` | 参与统计的记录总数。 |
+| `b` | 每个等长块包含的记录数。 |
+
+**返回值与副作用**<br>
+返回 `(tau_int, ess)`。`tau_int=b*blockvar/(2*rawvar)`，`ess=used/(2*tau_int)`。原始方差为零时两项均为 `NaN`，只有块方差为零时返回 `(0, NaN)`。
+
+[`src/Analysis.jl · L70`](../src/Analysis.jl#L70) · [English](functions_en.md#fn-analysis-70) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-4"></a>
+
+### `_occupation_slice`
+
+根据虚时间边界选择测量占据的时间切片。
+
+```text
+_occupation_slice(c::Cell{Thermal})
+_occupation_slice(c::Cell{Projector})
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `c` | 有限温度的 `Cell{Thermal}` 或具有偶数串长的 `Cell{Projector}`。 |
+
+**返回值与副作用**<br>
+返回测量前已作用的算符数。热组态取 0，投影组态取 `c.M÷2`。
+
+[`src/Observations.jl · L4`](../src/Observations.jl#L4) · [`src/Observations.jl · L5`](../src/Observations.jl#L5) · [English](functions_en.md#fn-observations-4) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-15"></a>
+
+### `Base.size`
+
+查询惰性占据乘积矩阵的形状。
+
+```text
+Base.size(a::OccupationPairs)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `a` | 以长度为 `L` 的占据向量为底层存储的 `OccupationPairs`。 |
+
+**返回值与副作用**<br>
+返回 `(L, L)`，无需计算任何矩阵元素。
+
+[`src/Observations.jl · L15`](../src/Observations.jl#L15) · [English](functions_en.md#fn-observations-15) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-16"></a>
+
+### `Base.getindex`
+
+通过 `a[i,j]` 按需读取同一组态中的占据乘积。
+
+```text
+Base.getindex(a::OccupationPairs, i::Int, j::Int)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `a` | 待索引的只读 `OccupationPairs` 矩阵。 |
+| `i` | 行对应的格点编号，范围为 `1:size(a,1)`。 |
+| `j` | 列对应的格点编号，范围为 `1:size(a,2)`。 |
+
+**返回值与副作用**<br>
+返回 `Bool`，两个格点都激发时为真。对角元等于该格点自身的占据。
+
+[`src/Observations.jl · L16`](../src/Observations.jl#L16) · [English](functions_en.md#fn-observations-16) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-32"></a>
+
+### `_occupations`
+
+从同一个布尔向量组装三种占据观测量。
+
+```text
+_occupations(x)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `x` | 非空的 `Vector{Bool}`，按格点编号排列。可能是下一次观测将覆盖的工作缓冲区。 |
+
+**返回值与副作用**<br>
+返回命名元组。`n` 为此刻的激发比例，`n_i` 直接引用 `x`，`n_in_j` 为共享 `x` 的惰性外积。两者都按只读处理。
+
+[`src/Observations.jl · L32`](../src/Observations.jl#L32) · [English](functions_en.md#fn-observations-32) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-46"></a>
+
+### `prepare_observer`
+
+为一条链准备观测回调，复用该链独有的临时存储。
+
+```text
+prepare_observer(observe, c)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `observe` | 单个观测函数，或由返回实标量的函数组成的非空元组或向量。多种数组观测量可由单个函数以命名元组返回。 |
+| `c` | 提供占据缓冲区大小和元素类型的初始组态。准备阶段不调用观测函数。 |
+
+**返回值与副作用**<br>
+对函数集合返回复用 `Float64` 行向量的闭包。单独传入 `occupation_observables`、`n_i` 或 `n_in_j` 时，闭包复用布尔向量。采样器在下次覆盖前读完结果。投影链单独使用 `n` 或 `density` 时也复用缓冲区。其余单个回调原样返回。
+
+[`src/Observations.jl · L46`](../src/Observations.jl#L46) · [English](functions_en.md#fn-observations-46) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-83"></a>
+
+### `accumulate_block`
+
+用在线均值和离差平方和递推式加入一个标量样本，每完成一块再更新块均值的统计量。
+
+```text
+accumulate_block(a::BlockMoments, x, k, b)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `a` | 前 `k-1` 个样本的 `BlockMoments`。第一次使用全零记录。 |
+| `x` | 当前分量的新样本值，应为有限实数。 |
+| `k` | 从 1 开始、逐次加 1 的样本编号。 |
+| `b` | 每个完整块的样本数，取固定正整数。 |
+
+**返回值与副作用**<br>
+返回新的 `BlockMoments`，保留原记录。每当 `k % b == 0` 时将 `partial` 清零。
+
+[`src/Observations.jl · L83`](../src/Observations.jl#L83) · [English](functions_en.md#fn-observations-83) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-109"></a>
+
+### `make_output`
+
+根据第一个保留样本的形状和字段分配输出存储。
+
+```text
+make_output(value, rows, b)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `value` | 实标量、向量、矩阵或由这些量组成的非空命名元组，可嵌套。后续观测须保持形状和字段顺序。 |
+| `rows` | 原始样本行数。`output=:stats` 时为 0，其余模式为 `params.Niter`。 |
+| `b` | 在线统计的正整数块长。仅保存样本时为 0。 |
+
+**返回值与副作用**<br>
+返回 `Measurement` 或保留原字段结构的命名元组。统计记录初始为零，样本存储尚未填充。首个样本也需由 `measure!` 写入。
+
+[`src/Observations.jl · L109`](../src/Observations.jl#L109) · [English](functions_en.md#fn-observations-109) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-122"></a>
+
+### `record_component!`
+
+记录一次观测中的单个实数分量，按输出模式更新原始样本和在线统计量。
+
+```text
+record_component!(out, k, j, x, b, used)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `out` | 当前标量或数组对应的 `Measurement`。 |
+| `k` | 从 1 开始的保留样本序号。 |
+| `j` | 按 Julia 列主序展开的分量编号，从 1 开始。标量固定为 1。 |
+| `x` | 可转换为 `Float64` 的实数。启用统计时，转换后须有限，尾块中的样本也会检查。 |
+| `b` | 统计块长。关闭统计时为 0。 |
+| `used` | 完整块覆盖的样本总数。仅保存样本时为 0。 |
+
+**返回值与副作用**<br>
+启用样本存储时写入 `out.samples[k,j]`。启用统计且 `k ≤ used` 时更新 `out.moments[j]`。返回 `nothing`。
+
+[`src/Observations.jl · L122`](../src/Observations.jl#L122) · [English](functions_en.md#fn-observations-122) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-138"></a>
+
+### `measure!`
+
+检查并记录一次回调的完整返回值。命名元组按字段递归处理。
+
+```text
+measure!(out::Measurement, k, value, b, used)
+measure!(out::NamedTuple, k, value, b, used)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `out` | 由 `make_output` 创建的 `Measurement` 或对应的嵌套命名元组。 |
+| `k` | 当前保留样本序号，从 1 开始。 |
+| `value` | 本次观测值。各标量和数组须与初次观测同形，命名元组的字段名及顺序须保持不变。 |
+| `b` | 每个统计块的样本数。仅保存样本时为 0。 |
+| `used` | 用于统计的完整块样本总数。关闭统计时为 0。 |
+
+**返回值与副作用**<br>
+逐分量写入 `out` 并返回 `nothing`。回调可在下次调用时复用本次返回的缓冲区。
+
+[`src/Observations.jl · L138`](../src/Observations.jl#L138) · [`src/Observations.jl · L152`](../src/Observations.jl#L152) · [English](functions_en.md#fn-observations-138) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-159"></a>
+
+### `sample_traces`
+
+把内部按列展开的样本恢复为以样本为第一维的数组。
+
+```text
+sample_traces(out)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `out` | 已填满原始样本的 `Measurement` 或相应的命名元组，适用于 `:samples` 和 `:both`。 |
+
+**返回值与副作用**<br>
+返回与样本存储共享数据的 `Float64` 数组或同字段命名元组。每个数组形状为 `(Niter, shape...)`，保留末尾不足一块的样本。
+
+[`src/Observations.jl · L159`](../src/Observations.jl#L159) · [English](functions_en.md#fn-observations-159) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-164"></a>
+
+### `component_stats`
+
+由完整块内的单分量统计记录计算均值、样本波动、均值误差和自相关诊断。
+
+```text
+component_stats(a::BlockMoments, used, b)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `a` | 该分量的 `BlockMoments`，只累计完整块中的样本。 |
+| `used` | 参与统计的样本数，须为 `b` 的整数倍且不少于 `2b`。 |
+| `b` | 每块的样本数，取正整数。完整块数 `B = used ÷ b`。 |
+
+**返回值与副作用**<br>
+返回 `mean`、`std`、`stderr`、`tau_int` 和 `ess`。`std` 是原始样本标准差，方差分母为 `used−1`。`stderr` 是块均值的样本标准差除以 `√B`。`tau_int` 用保留样本间隔计时，`ess` 为有效样本数。常量序列的后两项为 `NaN`。
+
+[`src/Observations.jl · L164`](../src/Observations.jl#L164) · [English](functions_en.md#fn-observations-164) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-174"></a>
+
+### `measurement_stats`
+
+逐分量汇总在线统计量，保留单次观测的形状与嵌套字段。
+
+```text
+measurement_stats(out, used, b)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `out` | 含在线统计记录的 `Measurement` 或相应的命名元组。 |
+| `used` | 所有分量共同使用的完整块样本总数。 |
+| `b` | 正整数块长，至少需要两个完整块。 |
+
+**返回值与副作用**<br>
+返回以 `mean`、`std`、`stderr`、`tau_int`、`ess` 为顶层字段的命名元组。例如 `r.mean.n_i` 是格点均值向量，`r.stderr.n_in_j` 是未连通关联的逐元素标准误。
+
+[`src/Observations.jl · L174`](../src/Observations.jl#L174) · [English](functions_en.md#fn-observations-174) · [↑ 本节](#loop) · [↑ 目录](#index)
+
+<a id="fn-observations-187"></a>
+
+### `finish_output`
+
+按所选输出模式整理单条链的结果，并为统计量附加分块信息。
+
+```text
+finish_output(out, output, total, used, b)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `out` | 采样结束后已填充的 `Measurement` 或命名元组。 |
+| `output` | 已校验的输出模式。`:samples` 保存原始样本，`:stats` 仅返回在线统计，`:both` 同时返回两者。 |
+| `total` | 预热和抽稀后保留的样本总数 `params.Niter`。 |
+| `used` | 用于统计的样本数 `total − total % b`。仅保留样本时为 0。 |
+| `b` | 在线统计的块长。仅保留样本时为 0。 |
+
+**返回值与副作用**<br>
+分别返回全部样本、统计结果或含 `samples` 和 `stats` 的命名元组。统计结果另含 `blocksize`、`nblocks`、`used` 和 `discarded`。末尾不完整块只从统计中剔除，原始样本始终保留全部 `total` 行。
+
+[`src/Observations.jl · L187`](../src/Observations.jl#L187) · [English](functions_en.md#fn-observations-187) · [↑ 本节](#loop) · [↑ 目录](#index)
 
 <a id="wrapper"></a>
 
@@ -3790,7 +4225,7 @@ wham(hist::AbstractArray{<:Real, 3})
 
 [↑ 目录](#index) · [English](functions_en.md#examples)
 
-[`entropy_example`](#fn-examples-entropy-5) · [`finite_example`](#fn-examples-finitet_example-5) · [`finite_example → energy`](#fn-examples-finitet_example-14) · [`report`](#fn-examples-report-4) · [`save_trace`](#fn-examples-report-9) · [`save_trace → x`](#fn-examples-report-30) · [`save_trace → y`](#fn-examples-report-31) · [`square_example`](#fn-examples-square-4) · [`square_example → pair`](#fn-examples-square-9) · [`zero_example`](#fn-examples-zerot_example-5) · [`zero_example → energy`](#fn-examples-zerot_example-14)
+[`entropy_example`](#fn-examples-entropy-5) · [`finite_example`](#fn-examples-finitet_example-5) · [`finite_example → energy`](#fn-examples-finitet_example-14) · [`report`](#fn-examples-report-4) · [`save_trace`](#fn-examples-report-9) · [`save_trace → x`](#fn-examples-report-30) · [`save_trace → y`](#fn-examples-report-31) · [`square_example`](#fn-examples-square-4) · [`square_example → pair`](#fn-examples-square-9) · [`zero_example`](#fn-examples-zerot_example-5) · [`zero_example → energy`](#fn-examples-zerot_example-14) · [`connected_stderr`](#fn-examples-observations-5) · [`connected_stderr → omitted_means`](#fn-examples-observations-11) · [`observations_example`](#fn-examples-observations-49) · [`observations_example → observe`](#fn-examples-observations-72) · [`observations_example → energy`](#fn-examples-observations-85) · [`pair_reference`](#fn-examples-observations-27) · [`save_observation_csv`](#fn-examples-observations-124) · [`save_observation_plot`](#fn-examples-observation_plot-4)
 
 <a id="fn-examples-entropy-5"></a>
 
@@ -4001,6 +4436,167 @@ energy(m)
 以外层模型和全串长度 `K` 调用 `projector_energy`，返回总能量。
 
 [`examples/zeroT_example.jl · L14`](../examples/zeroT_example.jl#L14) · [English](functions_en.md#fn-examples-zerot_example-14) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-5"></a>
+
+### `connected_stderr`
+
+对三个相关的观测量同步删块，估计连通关联 `Cᵢⱼ = ⟨nᵢnⱼ⟩ − ⟨nᵢ⟩⟨nⱼ⟩` 的标准误。
+
+```text
+connected_stderr(samples, i, j, blocksize)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `samples` | 占据观测的原始样本，含按时间对齐的 `n_i` 和 `n_in_j`，形状分别为 `Niter × L` 和 `Niter × L × L`。 |
+| `i` | 第一个格点编号，范围为 `1:L`。 |
+| `j` | 第二个格点编号，范围为 `1:L`。 |
+| `blocksize` | 每个连续块的样本数，取正整数。与在线统计使用相同块长，并保留至少两个完整块。 |
+
+**返回值与副作用**<br>
+舍去末尾不完整块，返回 `Cᵢⱼ` 的删块 jackknife 标准误。`stats.stderr.n_in_j[i,j]` 只描述未连通的 `⟨nᵢnⱼ⟩`。
+
+[`examples/observations.jl · L5`](../examples/observations.jl#L5) · [English](functions_en.md#fn-examples-observations-5) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-11"></a>
+
+### `connected_stderr → omitted_means`
+
+`connected_stderr` 内的局部函数，用块和计算单个观测量的删块均值。
+
+```text
+omitted_means(x)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `x` | 按时间排列的标量序列，来自同一格点或格点对。完整块覆盖前 `used` 个样本。 |
+
+**返回值与副作用**<br>
+返回长度为 `nblocks` 的向量。第 `k` 项为删去第 `k` 块后的均值。
+
+[`examples/observations.jl · L11`](../examples/observations.jl#L11) · [English](functions_en.md#fn-examples-observations-11) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-49"></a>
+
+### `observations_example`
+
+在七格点开链上演示 `:stats`、`:both` 与 `:samples`，用相同种子重放投影链，核对单格点序列。
+
+```text
+observations_example(seed=2026)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `seed` | 有限温链的 `Xoshiro` 种子，默认 2026。投影链使用 `seed + 1`。 |
+
+**返回值与副作用**<br>
+打印两个系综的能量与 ED 参考值、密度、局域占据、关联及分块误差，比较两种有限投影长度。返回命名元组 `(; thermal, run, C)`，分别为带诊断的有限温结果、投影结果和投影中点的连通关联矩阵。
+
+[`examples/observations.jl · L49`](../examples/observations.jl#L49) · [English](functions_en.md#fn-examples-observations-49) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-72"></a>
+
+### `observations_example → observe`
+
+投影示例的局部回调，将算符计数和中点占据观测合并到一个命名元组。
+
+```text
+observe(c)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `c` | 当前投影链借出的只读 `Cell`。 |
+
+**返回值与副作用**<br>
+返回 `m`、`n`、`n_i` 和 `n_in_j`，依次为单体恒等算符数、平均激发密度、局域占据向量和未连通的占据乘积矩阵。
+
+[`examples/observations.jl · L72`](../examples/observations.jl#L72) · [English](functions_en.md#fn-examples-observations-72) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-85"></a>
+
+### `observations_example → energy`
+
+观测示例中用于 `block_stats` 的局部能量变换，每次删块后重新计算。
+
+```text
+energy(m)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `m` | 完整块或删块后剩余样本的单体恒等算符平均数，满足 `0 < m ≤ params.M`。 |
+
+**返回值与副作用**<br>
+用外层模型和完整投影长度 `params.M` 调用 `projector_energy`，返回总能量。
+
+[`examples/observations.jl · L85`](../examples/observations.jl#L85) · [English](functions_en.md#fn-examples-observations-85) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-27"></a>
+
+### `pair_reference`
+
+用小系统的稠密矩阵计算一对格点在投影中点或基态的精确参考值。
+
+```text
+pair_reference(lat, model, i, j; M=nothing)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `lat` | 用于生成哈密顿量的格点图，至多 12 个格点。 |
+| `model` | 相互作用矩阵与 `lat` 相同的 `SSEModel`。采用 SSE 基底下的翻转符号与 `model.shift`。 |
+| `i` | 第一个格点的编号，在 `1:lat.L` 内。 |
+| `j` | 第二个格点的编号，在 `1:lat.L` 内。 |
+| `M` | 默认 `nothing`，取最低能量本征态。指定正偶数时从等振幅初态投影 `M÷2` 步。 |
+
+**返回值与副作用**<br>
+返回 `(; ni, nj, Q, C)`，依次为两点各自的激发概率、联合概率和连通关联。
+
+[`examples/observations.jl · L27`](../examples/observations.jl#L27) · [English](functions_en.md#fn-examples-observations-27) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observations-124"></a>
+
+### `save_observation_csv`
+
+把观测示例的格点和格点对估计值保存为两张表。
+
+```text
+save_observation_csv(result, dir)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `result` | `observations_example()` 的返回值，投影部分须保留原始序列以便同步删块。 |
+| `dir` | 输出目录，不存在时自动创建。 |
+
+**返回值与副作用**<br>
+写入或覆盖 `sites.csv` 和 `pairs.csv`。前者含两个系综的单点统计，后者含投影中点的二阶矩、连通关联和各自标准误。返回路径 `(; sites, pairs)`。
+
+[`examples/observations.jl · L124`](../examples/observations.jl#L124) · [English](functions_en.md#fn-examples-observations-124) · [↑ 本节](#examples) · [↑ 目录](#index)
+
+<a id="fn-examples-observation_plot-4"></a>
+
+### `save_observation_plot`
+
+把七格点示例的局域激发概率和投影中点的连通关联画成两幅并列的图。
+
+```text
+save_observation_plot(result, path)
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `result` | `observations_example()` 的结果。图例采用示例的 `β=2` 与 `M=256`。 |
+| `path` | SVG 文件的目标路径。 |
+
+**返回值与副作用**<br>
+创建父目录，写入或覆盖图像，返回 `path`。左图误差棒为一个分块标准误，右图颜色标尺为 `−0.25` 到 `0.25`。
+
+[`examples/observation_plot.jl · L4`](../examples/observation_plot.jl#L4) · [English](functions_en.md#fn-examples-observation_plot-4) · [↑ 本节](#examples) · [↑ 目录](#index)
 
 <a id="bench"></a>
 

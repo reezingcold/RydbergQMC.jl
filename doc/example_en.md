@@ -130,7 +130,7 @@ if N <= 12
 end
 ```
 
-## 4. Measure occupations across the chain once per sweep
+## 4. Measure site occupations and correlations
 
 Let $x_i$ be the occupation of atom $i$ on the current time slice. Its value is either 0 or 1. We want to compute
 
@@ -140,40 +140,69 @@ Q_{ij}=\langle x_i x_j\rangle,\qquad
 C_{ij}=Q_{ij}-\rho_i\rho_j.
 $$
 
-Read the occupation vector once per measurement. At finite temperature, use `c.initial`. At zero temperature, reconstruct the midpoint with `state_at!`. The callback accumulates $x_i x_j$ in a matrix local to the current chain and returns a scalar for the sampler to record. This avoids storing a separate $N\times N$ matrix for every sweep.
+### Measure all sites in one call
+
+For one chain, the [measurement tutorial](observations_en.md#connected) estimates connected correlation errors by omitting matched blocks. Section 6 below covers multiple independent chains.
+
+`occupation_observables(c)` reads the occupations once per retained sample, from the initial slice at finite temperature or the projector midpoint at zero temperature. It returns a named tuple with the spatial average `n`, vector `n_i` and unconnected product matrix `n_in_j`. Ask for `output=:stats` to accumulate statistics online and avoid storing all `Niter` matrices.
 
 ```julia
-function one_chain(model, params, seed; β=Inf)
+obs = zero_temperature_sse(model, p0, occupation_observables;
+                           rng=Xoshiro(103), output=:stats, blocksize=500)
+ρ = obs.mean.n_i
+C = obs.mean.n_in_j .- ρ * ρ'
+@show obs.nblocks obs.used obs.discarded
+@show obs.mean.n ρ C[1,2]
+@show obs.std.n_i[1] obs.stderr.n_i[1] obs.tau_int.n_i[1] obs.ess.n_i[1]
+@assert diag(obs.mean.n_in_j) ≈ ρ
+```
+
+`std` measures the spread of single observations. `stderr` estimates the uncertainty of the mean from the block means. `tau_int` is the integrated autocorrelation time in retained-sample intervals, and `ess` is the effective sample count. Each field has the same structure as one measurement.
+
+With the seed above on Julia 1.13.0, site 1 has an estimated excitation probability of 0.9381. The standard deviation of individual measurements is about 0.241, while the standard error of the mean is about 0.00383. For this site, the 16,000 correlated measurements correspond to about 3,964 effective samples.
+
+`obs.stderr.n_in_j[1,2]` is the standard error of $Q_{12}$. To estimate the error of $C_{12}$, we also need the covariance with the densities. Section 6 recomputes the means of both the occupations and their products after leaving out one entire chain at a time.
+
+### Select observables and keep the samples
+
+Pass `n` (equivalent to `density`), `n_i` or `n_in_j` directly to measure just one quantity. For one site or one pair, use `c -> n_i(c, 1)` or `c -> n_in_j(c, 1, 2)`. A single callback can return a real scalar, a vector, a matrix or a nested named tuple of these. A tuple or vector **of functions**, as in Sections 2 and 3, still requires a scalar from each function.
+
+```julia
+selected = finite_temperature_sse(
+    model, β, pT, c -> (sites=n_i(c), pair=n_in_j(c, 1, 2));
+    rng=Xoshiro(104), cutoff=:error, output=:both, blocksize=500, return_info=true
+)
+@show size(selected.data.samples.sites) selected.data.samples.pair[1]
+@show selected.data.stats.mean.sites selected.data.stats.stderr.pair
+```
+
+The default `output=:samples` keeps raw `Float64` values with the sample index first. The shapes for `n`, `n_i` and `n_in_j` are `(Niter,)`, `(Niter, N)` and `(Niter, N, N)`. A named tuple preserves the field names. `output=:both` returns `samples` and `stats` together. With `return_info=true` both live under `.data`.
+
+The two modes that compute statistics use `blocksize=isqrt(params.Niter)` by default. Choose a positive block length that leaves at least two complete blocks. Only complete blocks contribute to statistics. The raw samples still include the final partial block. Here `blocksize=500` gives 32 full blocks.
+
+### Measure energy and occupations on the same chain
+
+```julia
+function one_chain(model, params, seed; β=Inf, blocksize=500)
     rng = Xoshiro(seed)
-    n = model.L
-    buf = Vector{Bool}(undef, n)
-    Q = zeros(n, n)
-    project = β == Inf
-
-    function measure(c)
-        x = project ? state_at!(buf, c, c.M ÷ 2) : c.initial
-        for j in 1:n
-            x[j] || continue
-            for i in 1:n
-                Q[i,j] += x[i]
-            end
-        end
-        return project ? boundary_energy(c) : expansion_order(c)
-    end
-
-    if project
-        values = zero_temperature_sse(model, params, measure; rng=rng)
-        E = sum(values) / length(values)
+    if β == Inf
+        r = zero_temperature_sse(
+            model, params, c -> (energy=boundary_energy(c), occ=occupation_observables(c));
+            rng, output=:stats, blocksize
+        )
+        E = r.mean.energy
     else
-        values = finite_temperature_sse(model, β, params, measure;
-                                        rng=rng, cutoff=:error)
-        E = finite_energy(model, β, sum(values) / length(values))
+        r = finite_temperature_sse(
+            model, β, params, c -> (order=expansion_order(c), occ=occupation_observables(c));
+            rng, cutoff=:error, output=:stats, blocksize
+        )
+        E = finite_energy(model, β, r.mean.order)
     end
-    return (; seed, E, Q=Q ./ length(values))
+    return (; seed, E, rho=r.mean.occ.n_i, Q=r.mean.occ.n_in_j)
 end
 ```
 
-In `one_chain`, `β=Inf` selects the zero-temperature routine `zero_temperature_sse`. Both samplers call `measure` only after warmup and at the interval set by `thin`, so the denominator equals `params.Niter`. The callback treats `c` as read-only and reuses its own buffer `buf`.
+Here `β=Inf` selects `zero_temperature_sse`. The callback reads the cell `c` after warmup at the interval set by `thin`. Nesting `occupation_observables(c)` under `occ` keeps energy and occupations from the same measurements together.
 
 ## 5. Run independent chains on multiple threads
 
@@ -194,15 +223,14 @@ chains0 = run_chains(model, p0;      nchains=8, seed=20_000)
 @show [r.E for r in chains0]
 ```
 
-`--threads=4` sets the number of worker threads when Julia starts. `nchains=8` sets the number of independent chains. The two numbers can differ. Here we retain $8\times16\,000=128\,000$ samples at each temperature. The threads share read-only access to `model` and the parameters. Each chain has its own random number generator, sampler, `buf`, `Q`, and output slot `results[r]`. Avoid concurrent calls to `push!` on a shared array, and leave the model tables unchanged during sampling.
+`--threads=4` sets the number of worker threads when Julia starts. `nchains=8` sets the number of independent chains. The two numbers can differ. Here we retain $8\times16\,000=128\,000$ samples at each temperature. The threads share read-only access to `model` and the parameters. Each chain has its own random number generator, sampler, online statistics, and output slot `results[r]`. Avoid concurrent calls to `push!` on a shared array, and leave the model tables unchanged during sampling.
 
 ## 6. Combine results and estimate uncertainties
 
-Each chain retains the same number of samples, so each contributes equally to the mean of $Q$. **Pool the first and second moments before computing connected correlations.** To estimate the standard error of $C_{ij}$, leave out one entire chain at a time and recompute the densities and their product. This preserves the correlations between observables measured in the same sweep.
+Each chain contributes the same number of samples in complete blocks, so we weight all chains equally. **Pool the first and second moments before computing connected correlations.** To estimate the standard error of $C_{ij}$, leave out one entire chain at a time and recompute the densities and their product. This preserves the correlations between observables measured in the same sweep.
 
 ```julia
-function observables(Q)
-    rho = diag(Q)
+function observables(rho, Q)
     return (; rho, C=Q - rho * rho')
 end
 
@@ -217,9 +245,11 @@ function summarize(chains)
     R = length(chains)
     @assert R >= 2
     energies = block_stats([r.E for r in chains]; blocksize=1)
-    total = sum(r.Q for r in chains)
-    full = observables(total / R)
-    loo = [observables((total - r.Q) / (R-1)) for r in chains]
+    total_rho = sum(r.rho for r in chains)
+    total_Q = sum(r.Q for r in chains)
+    full = observables(total_rho / R, total_Q / R)
+    loo = [observables((total_rho - r.rho) / (R-1),
+                       (total_Q - r.Q) / (R-1)) for r in chains]
     return (E=energies.estimate, E_se=energies.stderr,
             rho=full.rho, rho_se=jackknife_se([x.rho for x in loo]),
             C=full.C, C_se=jackknife_se([x.C for x in loo]))
@@ -258,4 +288,4 @@ Both total energies agree with ED within two standard errors. In the single-chai
 - **Check convergence.** Increase the warmup length and try different initial states. Increase `M` at finite temperature and `K` at zero temperature. For a single chain, compare standard errors at `blocksize` values of 250, 500, and 1000. The standard error across chains measures only the variation between chains. Check separately for cutoff or projection bias common to all chains.
 - **Switch to period 3.** In Section 1, set `Rb_over_a` to `2.2` and `δ` to `2.5 * Ω`. In Section 2, set `M` in `pT` to `2048`, then rerun the example from the beginning. The stronger interactions make the original cutoff of 256 too small. In this example, the finite-temperature single-chain run reached a peak order of 1538. At zero temperature, `K` increased to 16568 with `model.shift`, and the density peaks shifted to sites 1, 4, and 7. After changing parameters, check convergence with respect to the cutoff and projection length, especially for weak correlations.
 
-See the [English guide](guide.en.md) for further derivations. To save counts from a single chain or plot the running energy estimate, see the [finite-temperature script](../examples/finiteT_example.jl) and the [zero-temperature script](../examples/zeroT_example.jl).
+See the [English guide](guide.en.md) for derivations, the [function reference](functions_en.md) for arguments, and the [measurement script](../examples/observations.jl) for more examples. To save counts from a single chain or plot the running energy estimate, see the [finite-temperature script](../examples/finiteT_example.jl) and the [zero-temperature script](../examples/zeroT_example.jl).

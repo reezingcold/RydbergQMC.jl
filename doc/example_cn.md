@@ -131,7 +131,7 @@ if N <= 12
 end
 ```
 
-## 4. 每轮测一次整条链的占据
+## 4. 测量格点占据与关联
 
 设 $x_i$ 为当前时间片上第 $i$ 个原子的占据数，取 0 或 1。我们要计算
 
@@ -141,40 +141,69 @@ Q_{ij}=\langle x_i x_j\rangle,\qquad
 C_{ij}=Q_{ij}-\rho_i\rho_j.
 $$
 
-每轮只需读一次占据向量。有限温度取 `c.initial`，零温用 `state_at!` 重建中点。回调把 $x_i x_j$ 累加到当前链自己的矩阵，同时返回一个标量供采样函数记录。这样无需保存每轮的 $N\times N$ 矩阵。
+### 一次测量所有格点
+
+如果只跑一条链，可参考[测量专题](observations_cn.md#connected)，其中用同步删块估计连通关联的误差。本文第 6 节介绍有多条独立链时的做法。
+
+`occupation_observables(c)` 对每个保留样本只读取一次占据态。有限温度取起始时间片，零温取投影串中点。返回的命名元组包含全链平均密度 `n`、占据向量 `n_i` 和未连通的占据乘积矩阵 `n_in_j`。使用 `output=:stats` 在线统计，无需保存全部 `Niter` 张矩阵。
 
 ```julia
-function one_chain(model, params, seed; β=Inf)
+obs = zero_temperature_sse(model, p0, occupation_observables;
+                           rng=Xoshiro(103), output=:stats, blocksize=500)
+ρ = obs.mean.n_i
+C = obs.mean.n_in_j .- ρ * ρ'
+@show obs.nblocks obs.used obs.discarded
+@show obs.mean.n ρ C[1,2]
+@show obs.std.n_i[1] obs.stderr.n_i[1] obs.tau_int.n_i[1] obs.ess.n_i[1]
+@assert diag(obs.mean.n_in_j) ≈ ρ
+```
+
+`std` 描述单次观测值的离散程度，`stderr` 用块均值估计平均值的标准误。`tau_int` 是以保留样本间隔为单位的积分自相关时间，`ess` 是有效样本数。每个字段都保持单次观测的结构。
+
+在 Julia 1.13.0 上用上面的种子，第 1 个格点的激发概率约为 0.9381，单次观测的标准差约为 0.241，均值的标准误约为 0.00383。16,000 个相关样本在这个格点上对应约 3,964 个有效样本。
+
+`obs.stderr.n_in_j[1,2]` 给出 $Q_{12}$ 的标准误。估计 $C_{12}$ 的误差还需要考虑与密度的协方差，第 6 节每次删去一整条链，同时重算密度和占据乘积的均值。
+
+### 自选观测量并保留原始样本
+
+只测一种量时，可直接传入 `n`（等价于 `density`）、`n_i` 或 `n_in_j`。只测一个格点或一对格点时，用 `c -> n_i(c, 1)` 或 `c -> n_in_j(c, 1, 2)`。单个回调可以返回实标量、向量、矩阵或由它们组成的嵌套命名元组。像第 2、3 节那样传入**多个函数组成的元组或向量**时，每个函数仍须返回标量。
+
+```julia
+selected = finite_temperature_sse(
+    model, β, pT, c -> (sites=n_i(c), pair=n_in_j(c, 1, 2));
+    rng=Xoshiro(104), cutoff=:error, output=:both, blocksize=500, return_info=true
+)
+@show size(selected.data.samples.sites) selected.data.samples.pair[1]
+@show selected.data.stats.mean.sites selected.data.stats.stderr.pair
+```
+
+默认的 `output=:samples` 保存 `Float64` 原始样本，第一维为样本编号。`n`、`n_i` 和 `n_in_j` 对应的尺寸分别为 `(Niter,)`、`(Niter, N)` 和 `(Niter, N, N)`。命名元组保留原字段名。`output=:both` 同时返回 `samples` 和 `stats`。使用 `return_info=true` 时，两者都放在 `.data` 下。
+
+两种需要统计的模式默认取 `blocksize=isqrt(params.Niter)`。块长应为正整数，且至少能分出两个完整块。只有完整块参与统计，原始样本仍保留末尾不足一块的部分。这里 `blocksize=500` 正好分成 32 个完整块。
+
+### 在同一条链上测量能量和占据
+
+```julia
+function one_chain(model, params, seed; β=Inf, blocksize=500)
     rng = Xoshiro(seed)
-    n = model.L
-    buf = Vector{Bool}(undef, n)
-    Q = zeros(n, n)
-    project = β == Inf
-
-    function measure(c)
-        x = project ? state_at!(buf, c, c.M ÷ 2) : c.initial
-        for j in 1:n
-            x[j] || continue
-            for i in 1:n
-                Q[i,j] += x[i]
-            end
-        end
-        return project ? boundary_energy(c) : expansion_order(c)
-    end
-
-    if project
-        values = zero_temperature_sse(model, params, measure; rng=rng)
-        E = sum(values) / length(values)
+    if β == Inf
+        r = zero_temperature_sse(
+            model, params, c -> (energy=boundary_energy(c), occ=occupation_observables(c));
+            rng, output=:stats, blocksize
+        )
+        E = r.mean.energy
     else
-        values = finite_temperature_sse(model, β, params, measure;
-                                        rng=rng, cutoff=:error)
-        E = finite_energy(model, β, sum(values) / length(values))
+        r = finite_temperature_sse(
+            model, β, params, c -> (order=expansion_order(c), occ=occupation_observables(c));
+            rng, cutoff=:error, output=:stats, blocksize
+        )
+        E = finite_energy(model, β, r.mean.order)
     end
-    return (; seed, E, Q=Q ./ length(values))
+    return (; seed, E, rho=r.mean.occ.n_i, Q=r.mean.occ.n_in_j)
 end
 ```
 
-`β=Inf` 是这里给 `one_chain` 约定的零温开关。真正调用的是 `zero_temperature_sse`。两个采样函数只在热化结束且满足 `thin` 间隔时调用 `measure`，所以分母等于 `params.Niter`。回调只读取 `c`，自己的缓冲区 `buf` 可以反复使用。
+这里用 `β=Inf` 选择 `zero_temperature_sse`。热化结束后，回调按 `thin` 指定的间隔只读访问组态 `c`。将 `occupation_observables(c)` 嵌套在 `occ` 字段中，就能把同一次测量得到的能量信息和占据放在一起。
 
 ## 5. 用多线程跑独立链
 
@@ -195,15 +224,14 @@ chains0 = run_chains(model, p0;      nchains=8, seed=20_000)
 @show [r.E for r in chains0]
 ```
 
-`--threads=4` 在启动 Julia 时设置工作线程数。`nchains=8` 决定独立链数，两者可以不同。这里每种温度各保留 $8\times16\,000=128\,000$ 轮。线程共享只读的 `model` 和参数，每条链独占随机数生成器、采样器、`buf`、`Q` 和 `results[r]`。不要对共享数组并发调用 `push!`，也不要在采样中改动模型表。
+`--threads=4` 在启动 Julia 时设置工作线程数。`nchains=8` 决定独立链数，两者可以不同。这里每种温度各保留 $8\times16\,000=128\,000$ 轮。线程共享只读的 `model` 和参数，每条链独占随机数生成器、采样器、在线统计量和输出位置 `results[r]`。不要对共享数组并发调用 `push!`，也不要在采样中改动模型表。
 
 ## 6. 合并结果与估计误差
 
-每条链保留相同数量的样本，所以可以对各链的 $Q$ 等权平均。**先合并一阶、二阶矩，再计算连通关联**。对 $C_{ij}$ 的误差，每次删去一整条链，重算密度和乘积。这样保留了同一轮中各观测量之间的相关性。
+每条链参与统计的样本数相同，所以可以对各链等权平均。**先合并一阶、二阶矩，再计算连通关联**。对 $C_{ij}$ 的误差，每次删去一整条链，重算密度和乘积。这样保留了同一轮中各观测量之间的相关性。
 
 ```julia
-function observables(Q)
-    rho = diag(Q)
+function observables(rho, Q)
     return (; rho, C=Q - rho * rho')
 end
 
@@ -218,9 +246,11 @@ function summarize(chains)
     R = length(chains)
     @assert R >= 2
     energies = block_stats([r.E for r in chains]; blocksize=1)
-    total = sum(r.Q for r in chains)
-    full = observables(total / R)
-    loo = [observables((total - r.Q) / (R-1)) for r in chains]
+    total_rho = sum(r.rho for r in chains)
+    total_Q = sum(r.Q for r in chains)
+    full = observables(total_rho / R, total_Q / R)
+    loo = [observables((total_rho - r.rho) / (R-1),
+                       (total_Q - r.Q) / (R-1)) for r in chains]
     return (E=energies.estimate, E_se=energies.stderr,
             rho=full.rho, rho_se=jackknife_se([x.rho for x in loo]),
             C=full.C, C_se=jackknife_se([x.C for x in loo]))
@@ -259,4 +289,4 @@ end
 - **检查收敛。** 增加热化长度并尝试不同初态。有限温增大 `M`，零温增大 `K`。单链可将 `blocksize` 改为 250、500、1000 比较标准误。多链的标准误只反映链间波动，所有链共同受到的截断或投影偏差需要另行检查。
 - **切换到周期 3。** 在第 1 节把 `Rb_over_a` 改为 `2.2`，`δ` 改为 `2.5 * Ω`，在第 2 节把 `pT` 中的 `M` 改为 `2048`，然后从头运行。相互作用增强后，原来的上限 256 已经不够。本例实测有限温单链峰值为 1538，零温 `K` 随 `model.shift` 增至 16568，密度峰移到第 1、4、7 个格点。换参数后仍要检查截断和投影收敛，尤其要留意较弱的关联。
 
-更多推导见[中文手册](guide.zh-CN.md)。如需保存单链计数或绘制累计能量曲线，可参考[有限温度脚本](../examples/finiteT_example.jl)和[零温脚本](../examples/zeroT_example.jl)。
+更多推导见[中文手册](guide.zh-CN.md)，各参数的含义见[函数参考](functions_cn.md)，更多测量示例见[观测量脚本](../examples/observations.jl)。如需保存单链计数或绘制累计能量曲线，可参考[有限温度脚本](../examples/finiteT_example.jl)和[零温脚本](../examples/zeroT_example.jl)。

@@ -1,8 +1,8 @@
 # RydbergQMC.jl function reference
 
-[中文](functions_cn.md) · [Runnable examples](#quickstart) · [Chain tutorial](example_en.md) · [S₂ guide](entropy_en.md) · [Project home](../README.md)
+[中文](functions_cn.md) · [Runnable examples](#quickstart) · [Chain tutorial](example_en.md) · [Measurement tutorial](observations_en.md) · [S₂ guide](entropy_en.md) · [Project home](../README.md)
 
-Start with [`SSEModel`](#api-ssemodel). Use [thermal SSE](#api-finite-temperature-sse) or [ground-state projection](#api-zero-temperature-sse) for energy, [`state_at!`](#api-state-at-mut) for local occupations and [`renyi2_entropy`](#renyi) for entropy. The four-site examples below walk through these calculations.
+Start with [`SSEModel`](#api-ssemodel). Use [thermal SSE](#api-finite-temperature-sse) or [ground-state projection](#api-zero-temperature-sse) for energy, [`occupation_observables`](#api-occupation-observables) for local occupations and [`renyi2_entropy`](#renyi) for entropy. The four-site examples below walk through these calculations.
 
 <a id="index"></a>
 
@@ -14,7 +14,7 @@ Start with [`SSEModel`](#api-ssemodel). Use [thermal SSE](#api-finite-temperatur
 | [Model and weights](#model) | [`SSEModel`](#api-ssemodel) · [`construct_Cmat`](#api-construct-cmat) · [`construct_Wbond`](#api-construct-wbond) |
 | [Running a Monte Carlo chain](#sample) | [`finite_temperature_sse`](#api-finite-temperature-sse) · [`zero_temperature_sse`](#api-zero-temperature-sse) |
 | [Stepping a sampler](#step) | [`thermal_sampler`](#api-thermal-sampler) · [`projector_sampler`](#api-projector-sampler) · [`sweep!`](#api-sweep-mut) |
-| [Configurations and observables](#obs) | [`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell) |
+| [Configurations and observables](#obs) | [`occupation_observables`](#api-occupation-observables) · [`n`](#api-n) · [`n_i`](#api-n-i) · [`n_in_j`](#api-n-in-j) · [`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell) |
 | [Energy from operator counts](#energy) | [`finite_energy`](#api-finite-energy) · [`projector_energy`](#api-projector-energy) |
 | [Uncertainty and autocorrelation](#stats) | [`block_stats`](#api-block-stats) · [`autocorrelation`](#api-autocorrelation) |
 | [Exact diagonalization](#ed) | [`Hamiltonian`](#api-hamiltonian) · [`exact_energy`](#api-exact-energy) |
@@ -28,7 +28,7 @@ Start with [`SSEModel`](#api-ssemodel). Use [thermal SSE](#api-finite-temperatur
 **Script appendices**<br>
 [Example scripts](#examples) · [Benchmark and validation scripts](#bench)
 
-This reference covers 155 named function and method definitions and 15 structs in `src/`, plus 18 functions in `examples/` and `benchmark/`. Overloads share parameter descriptions and link to individual definitions. A trailing `!` usually indicates mutation. In signatures, parameters after `;` are keywords. Julia infers type parameters such as `F` in `where F`.
+This reference covers 175 named function and method definitions and 18 structs in `src/`, plus 26 functions in `examples/` and `benchmark/`. Overloads share parameter descriptions and link to individual definitions. A trailing `!` usually indicates mutation. In signatures, parameters after `;` are keywords. Julia infers type parameters such as `F` in `where F`.
 
 ## Notation and counting conventions
 
@@ -87,27 +87,16 @@ edge = block_stats(z[:, 2]; blocksize=100)
 
 ### Local occupations and connected correlations
 
-Read the midpoint after each sweep to estimate `n[i] = ⟨nᵢ⟩` and `C[i,j] = ⟨nᵢnⱼ⟩ − ⟨nᵢ⟩⟨nⱼ⟩`. Each sweep overwrites the buffer `x`. The final assertion checks a diagonal entry using `nᵢ² = nᵢ`.
+`occupation_observables` reads the midpoint once per row. `:stats` accumulates component means and variances without storing the matrix trace. `stderr.n_in_j` applies to the pair product. See the [complete script](../examples/observations.jl) for synchronized block omissions when estimating connected errors.
 
 ```julia
-let s = projector_sampler(model, 192; rng=Xoshiro(19))
-    x = Vector{Bool}(undef, model.L)
-    n = zeros(model.L)
-    nn = zeros(model.L, model.L)
-    for _ in 1:500
-        sweep!(s)
-    end
-    for _ in 1:4000
-        c = sweep!(s)
-        state_at!(x, c, c.M ÷ 2)
-        n .+= x
-        nn .+= x .* transpose(x)
-    end
-    n ./= 4000
-    C = nn ./ 4000 .- n .* transpose(n)
-    @show n C[1, 3]
-    @assert C[1, 1] ≈ n[1] * (1 - n[1])
-end
+r0 = zero_temperature_sse(model, (M=192, warmup=500, Niter=4000),
+                          occupation_observables; rng=Xoshiro(19),
+                          output=:stats, blocksize=100)
+rho = r0.mean.n_i
+C = r0.mean.n_in_j .- rho * rho'
+@show rho C[1, 3] r0.std.n_i[1] r0.stderr.n_i[1] r0.tau_int.n_i[1]
+@assert C[1, 1] ≈ rho[1] * (1 - rho[1])
 ```
 
 ### Estimate S₂ from a model
@@ -363,7 +352,17 @@ Returns four matrices in a vector ordered `00,01,10,11`. Read only `i<j`. The en
 
 [↑ Contents](#index) · [中文](functions_cn.md#sample)
 
-Each call runs one chain. Each callback in `observe` supplies a scalar. To collect an entire bit string or matrix per measurement, see [stepping a sampler](#step). Give independent threads their own RNGs and mutable buffers. They may share the precomputed read-only model.
+Pass `output` and `blocksize` as sampler keywords after the semicolon. The callback result determines the shape of each statistic. Give each independent chain its own random stream and mutable buffers.
+
+| `observe` | Raw samples | `stats.mean` |
+| --- | --- | --- |
+| `n` | `Niter` | `Float64` |
+| `n_i` | `Niter × L` | `L` |
+| `n_in_j` | `Niter × L × L` | `L × L` |
+| `occupation_observables` | All three fields | `.n`, `.n_i`, `.n_in_j` |
+| `(density, c -> n_i(c,1))` | `Niter × 2` | `2` |
+
+`std` is the sample standard deviation with denominator `used−1`. `stderr` is the sample standard deviation of block means divided by `√nblocks`. `tau_int` estimates the integrated autocorrelation time in saved-sample intervals, and `ess` is the effective sample count. Both are `NaN` for constant traces. Vary block size to check error stability.
 
 <a id="api-finite-temperature-sse"></a>
 
@@ -395,25 +394,27 @@ finite_temperature_sse(
 | `params.Niter` | Required positive number of rows retained after warmup and thinning. |
 | `params.warmup` | Nonnegative number of initial sweeps to discard, default 0. |
 | `params.thin` | Positive number of sweeps per retained row, default 1. Total sweeps are `warmup + thin*Niter`. |
-| `observe` | A callback `f(c)` returning a scalar convertible to `Float64`, or a nonempty tuple or vector of callbacks evaluated in column order. |
+| `observe` | Once per retained row, `f(c)` returns a real scalar, vector, matrix or nested named tuple of these. Keep shapes, field names and field order fixed. A tuple or vector of callbacks requires one scalar per callback. |
 | `rng` | RNG, default `Random.default_rng()`. Use a separately seeded `Xoshiro` for each independent run. |
 | `initial` | Initial occupations, one per site, convertible to a Boolean vector. The default `nothing` draws random bits. |
-| `kwargs` | Forwarded keywords. The lattice form also accepts `rng` and `initial`. Both forms take the following four controls. |
+| `kwargs` | Forwarded keywords. The lattice form also accepts `rng` and `initial`. Both forms take the following six controls. |
+| `output` | `:samples` (default) saves the trace, `:stats` keeps online statistics only, and `:both` returns `(; samples, stats)` for the same chain. |
+| `blocksize` | Records per complete block for statistics. `nothing` uses `isqrt(params.Niter)`. Supply a positive integer allowing at least two blocks. Ignored for `:samples`. |
 | `copy_cell` | Default `false` borrows the live cell. With `true`, copy mutable state once per recorded row. All its callbacks share that copy. |
 | `check_every` | Consistency-check interval in sweeps, including warmup. A nonnegative integer, with 0 disabling checks by default. |
 | `cutoff` | If the thermal peak order after warmup reaches `0.95M`, warn with `:warn` (default), throw with `:error` or suppress with `:ignore`. Projector runs never trigger the cutoff. |
 | `return_info` | Default `false`. Set to `true` to return data with diagnostics. |
 
 **Return value and side effects**<br>
-One callback yields a vector of length `Niter`. A collection yields an `Niter × number of observables` matrix. With `return_info=true` the named tuple contains `data`, `warmup`, `thin`, `sweeps`, `peak_count` and `near_cutoff`. The peak covers every post-warmup sweep, including unsaved sweeps.
+`:samples` returns `Float64` arrays with `Niter` first. Named tuples store traces by field. Callback collections yield one column per function. `:stats` returns componentwise `mean`, `std`, `stderr`, `tau_int` and `ess` plus `nblocks`, `blocksize`, `used` and `discarded` for the run. Only statistics omit an incomplete tail. With `return_info=true` the chosen result is under `data` alongside `warmup`, `thin`, `sweeps`, `peak_count` and `near_cutoff`. The peak covers all post-warmup sweeps.
 
-[`src/Sampling.jl · L69`](../src/Sampling.jl#L69) · [`src/Sampling.jl · L73`](../src/Sampling.jl#L73) · [中文](functions_cn.md#api-finite-temperature-sse) · [↑ Section](#sample) · [↑ Contents](#index)
+[`src/Sampling.jl · L88`](../src/Sampling.jl#L88) · [`src/Sampling.jl · L92`](../src/Sampling.jl#L92) · [中文](functions_cn.md#api-finite-temperature-sse) · [↑ Section](#sample) · [↑ Contents](#index)
 
 <a id="api-zero-temperature-sse"></a>
 
 ### `zero_temperature_sse`
 
-Run one projector chain with free ends. Use `density` or a scalar callback based on `state_at(c,c.M÷2)` for midpoint observables.
+Run one projector chain with free ends. Use `occupation_observables` for midpoint density, local occupations and pair products in one callback.
 
 ```text
 zero_temperature_sse(
@@ -437,19 +438,21 @@ zero_temperature_sse(
 | `params.Niter` | Required positive number of rows retained after warmup and thinning. |
 | `params.warmup` | Nonnegative number of initial sweeps to discard, default 0. |
 | `params.thin` | Positive number of sweeps per retained row, default 1. Total sweeps are `warmup + thin*Niter`. |
-| `observe` | A callback `f(c)` returning a scalar convertible to `Float64`, or a nonempty tuple or vector of callbacks evaluated in column order. |
+| `observe` | Once per retained row, `f(c)` returns a real scalar, vector, matrix or nested named tuple of these. Keep shapes, field names and field order fixed. A tuple or vector of callbacks requires one scalar per callback. |
 | `rng` | RNG, default `Random.default_rng()`. Use a separately seeded `Xoshiro` for each independent run. |
 | `initial` | Initial occupations, one per site, convertible to a Boolean vector. The default `nothing` draws random bits. |
-| `kwargs` | Forwarded keywords. The lattice form also accepts `rng` and `initial`. Both forms take the following four controls. |
+| `kwargs` | Forwarded keywords. The lattice form also accepts `rng` and `initial`. Both forms take the following six controls. |
+| `output` | `:samples` (default) saves the trace, `:stats` keeps online statistics only, and `:both` returns `(; samples, stats)` for the same chain. |
+| `blocksize` | Records per complete block for statistics. `nothing` uses `isqrt(params.Niter)`. Supply a positive integer allowing at least two blocks. Ignored for `:samples`. |
 | `copy_cell` | Default `false` borrows the live cell. With `true`, copy mutable state once per recorded row. All its callbacks share that copy. |
 | `check_every` | Consistency-check interval in sweeps, including warmup. A nonnegative integer, with 0 disabling checks by default. |
 | `cutoff` | If the thermal peak order after warmup reaches `0.95M`, warn with `:warn` (default), throw with `:error` or suppress with `:ignore`. Projector runs never trigger the cutoff. |
 | `return_info` | Default `false`. Set to `true` to return data with diagnostics. |
 
 **Return value and side effects**<br>
-One callback yields a vector of length `Niter`. A collection yields an `Niter × number of observables` matrix. With `return_info=true` the named tuple contains `data`, `warmup`, `thin`, `sweeps`, `peak_count` and `near_cutoff`. The peak covers every post-warmup sweep, including unsaved sweeps.
+`:samples` returns `Float64` arrays with `Niter` first. Named tuples store traces by field. Callback collections yield one column per function. `:stats` returns componentwise `mean`, `std`, `stderr`, `tau_int` and `ess` plus `nblocks`, `blocksize`, `used` and `discarded` for the run. Only statistics omit an incomplete tail. With `return_info=true` the chosen result is under `data` alongside `warmup`, `thin`, `sweeps`, `peak_count` and `near_cutoff`. The peak covers all post-warmup sweeps.
 
-[`src/Sampling.jl · L89`](../src/Sampling.jl#L89) · [`src/Sampling.jl · L93`](../src/Sampling.jl#L93) · [中文](functions_cn.md#api-zero-temperature-sse) · [↑ Section](#sample) · [↑ Contents](#index)
+[`src/Sampling.jl · L110`](../src/Sampling.jl#L110) · [`src/Sampling.jl · L114`](../src/Sampling.jl#L114) · [中文](functions_cn.md#api-zero-temperature-sse) · [↑ Section](#sample) · [↑ Contents](#index)
 
 <a id="step"></a>
 
@@ -533,9 +536,90 @@ Update the sampler and return its live `s.cell`. The next sweep reuses that obje
 
 [↑ Contents](#index) · [中文](functions_cn.md#obs)
 
-[`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell)
+[`occupation_observables`](#api-occupation-observables) · [`n`](#api-n) · [`n_i`](#api-n-i) · [`n_in_j`](#api-n-in-j) · [`density`](#api-density) · [`state_at`](#api-state-at) · [`state_at!`](#api-state-at-mut) · [`expansion_order`](#api-expansion-order) · [`site_identity_count`](#api-site-identity-count) · [`boundary_energy`](#api-boundary-energy) · [`check` · Cell](#api-check-cell)
 
-`density(c)` averages over sites. Use `state_at(c,p)[i]` for a single site, with `p=c.M÷2` for the projector midpoint or `p=0` for the thermal boundary.
+`density(c)` averages over sites. Use `n_i(c,i)` for a single site or `state_at(c,p)[i]` at a chosen slice, with `p=c.M÷2` for the projector midpoint or `p=0` for the thermal boundary.
+
+<a id="api-occupation-observables"></a>
+
+### `occupation_observables`
+
+Read the thermal boundary or projector midpoint once to measure density, site occupations and pair products together.
+
+```text
+occupation_observables(c::Cell)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `c` | Current thermal or projector cell. A direct call creates an independent occupation snapshot. The sampler reuses a buffer when given this function directly. |
+
+**Return value and side effects**<br>
+Return a named tuple with `n`, `n_i` and `n_in_j`. The vector and lazy matrix share one snapshot and should be treated as read-only. For the connected correlation `⟨nᵢnⱼ⟩ − ⟨nᵢ⟩⟨nⱼ⟩`, omit the same block from all three moments to estimate the error as in `examples/observations.jl`.
+
+[`src/Observations.jl · L42`](../src/Observations.jl#L42) · [中文](functions_cn.md#api-occupation-observables) · [↑ Section](#obs) · [↑ Contents](#index)
+
+<a id="api-n"></a>
+
+### `n`
+
+Compute the spatially averaged excitation density of one configuration, equivalent to `density(c)`.
+
+```text
+n(c::Cell)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `c` | A thermal cell supplies `c.initial` and a projector cell supplies the occupations at `c.M÷2`. |
+
+**Return value and side effects**<br>
+Return the number of excited sites divided by `c.L`, between zero and one. The separate field `c.n` counts operators.
+
+[`src/Observations.jl · L2`](../src/Observations.jl#L2) · [中文](functions_cn.md#api-n) · [↑ Section](#obs) · [↑ Contents](#index)
+
+<a id="api-n-i"></a>
+
+### `n_i`
+
+Read the excitation occupations of all sites or one selected site in a single measurement.
+
+```text
+n_i(c::Cell)
+n_i(c::Cell, i::Integer)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `c` | Thermal cell measured at its initial boundary or projector cell measured at its midpoint. |
+| `i` | Site index in `1:c.L` for the single-site form. |
+
+**Return value and side effects**<br>
+A direct call to `n_i(c)` returns an independent `Vector{Bool}` snapshot of length `c.L`. The form `n_i(c,i)` returns one `Bool`. Passing `n_i` directly as a sampling callback enables internal reuse of a temporary vector.
+
+[`src/Observations.jl · L8`](../src/Observations.jl#L8) · [`src/Observations.jl · L9`](../src/Observations.jl#L9) · [中文](functions_cn.md#api-n-i) · [↑ Section](#obs) · [↑ Contents](#index)
+
+<a id="api-n-in-j"></a>
+
+### `n_in_j`
+
+Measure the equal-time product `nᵢnⱼ` for the full matrix or a selected pair of sites.
+
+```text
+n_in_j(c::Cell)
+n_in_j(c::Cell, i::Integer, j::Integer)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `c` | Cell supplying occupations at the thermal boundary or projector midpoint. |
+| `i` | First site index in `1:c.L` for the single-pair form. |
+| `j` | Second site index in `1:c.L` for the single-pair form. It can equal `i`. |
+
+**Return value and side effects**<br>
+A direct call to `n_in_j(c)` returns a read-only lazy Boolean matrix of shape `c.L × c.L` backed by an independent snapshot. The form `n_in_j(c,i,j)` tracks only the two selected occupations and returns one `Bool`. The sample mean estimates the unconnected moment `⟨nᵢnⱼ⟩`.
+
+[`src/Observations.jl · L19`](../src/Observations.jl#L19) · [`src/Observations.jl · L20`](../src/Observations.jl#L20) · [中文](functions_cn.md#api-n-in-j) · [↑ Section](#obs) · [↑ Contents](#index)
 
 <a id="api-density"></a>
 
@@ -751,9 +835,9 @@ block_stats(
 | `transform` | Defaults to `identity`. Applied to the overall mean and each omission mean. Each result must be real and finite. Useful for the nonlinear projector energy. |
 
 **Return value and side effects**<br>
-Returns `estimate`, `stderr`, `nblocks`, `blocksize`, `used` and `discarded`. The raw trace also gives the estimated integrated autocorrelation time `tau_int` and effective sample count `ess=used/(2tau_int)`. Both are `NaN` for a constant trace. Vary block size to check error stability.
+Returns `estimate`, `stderr`, `nblocks`, `blocksize`, `used` and `discarded`. `std` is the sample standard deviation over complete blocks before transformation, with denominator `used−1`. The raw trace also gives the estimated integrated autocorrelation time `tau_int` and effective sample count `ess=used/(2tau_int)`. Both are `NaN` for a constant trace. Vary block size to check error stability.
 
-[`src/Analysis.jl · L30`](../src/Analysis.jl#L30) · [中文](functions_cn.md#api-block-stats) · [↑ Section](#stats) · [↑ Contents](#index)
+[`src/Analysis.jl · L31`](../src/Analysis.jl#L31) · [中文](functions_cn.md#api-block-stats) · [↑ Section](#stats) · [↑ Contents](#index)
 
 <a id="api-autocorrelation"></a>
 
@@ -773,7 +857,7 @@ autocorrelation(samples::AbstractVector{<:Real}, maxlag::Integer)
 **Return value and side effects**<br>
 Returns `maxlag+1` values. Index `k+1` is lag `k`. A nonconstant trace starts at 1. A constant trace gives all `NaN`.
 
-[`src/Analysis.jl · L78`](../src/Analysis.jl#L78) · [中文](functions_cn.md#api-autocorrelation) · [↑ Section](#stats) · [↑ Contents](#index)
+[`src/Analysis.jl · L84`](../src/Analysis.jl#L84) · [中文](functions_cn.md#api-autocorrelation) · [↑ Section](#stats) · [↑ Contents](#index)
 
 <a id="ed"></a>
 
@@ -1295,7 +1379,7 @@ The legacy entry points [FiniteTemperatureSSE.jl](../src/FiniteTemperatureSSE.jl
 
 [↑ Contents](#index) · [中文](functions_cn.md#storage)
 
-[`Proposal`](#fn-model-2) · [`AliasTable`](#fn-model-7) · [`Thermal`](#fn-cell-14) · [`Projector`](#fn-cell-17) · [`Sampler`](#fn-updates-3)
+[`Proposal`](#fn-model-2) · [`AliasTable`](#fn-model-7) · [`Thermal`](#fn-cell-14) · [`Projector`](#fn-cell-17) · [`Sampler`](#fn-updates-3) · [`OccupationPairs`](#fn-observations-12) · [`BlockMoments`](#fn-observations-74) · [`Measurement`](#fn-observations-103)
 
 [`Boundary`](../src/Cell.jl#L13) is the abstract imaginary-time boundary type. `Thermal` closes the string in time and `Projector` leaves two free ends. The interaction graph sets the spatial boundary.
 
@@ -1402,6 +1486,74 @@ Sampler(
 Return a `Sampler`. Use `thermal_sampler` or `projector_sampler` to initialize independent chains conveniently.
 
 [`src/Updates.jl · L3`](../src/Updates.jl#L3) · [中文](functions_cn.md#fn-updates-3) · [↑ Section](#storage) · [↑ Contents](#index)
+
+<a id="fn-observations-12"></a>
+
+### `OccupationPairs` · fields
+
+Represent a symmetric Boolean outer product with one occupation vector and evaluate entries on demand.
+
+```text
+OccupationPairs(occupations::Vector{Bool})
+```
+
+| Field | Meaning |
+| --- | --- |
+| `occupations` | Length-`L` `Vector{Bool}` in site order. The matrix shares this vector, so keep its contents fixed while reading the matrix. |
+
+**Object and usage**<br>
+Return a read-only lazy `L × L` matrix of type `OccupationPairs`. Changes to the backing vector affect subsequent reads. Use `Matrix(a)` to retain a separate dense matrix.
+
+[`src/Observations.jl · L12`](../src/Observations.jl#L12) · [中文](functions_cn.md#fn-observations-12) · [↑ Section](#storage) · [↑ Contents](#index)
+
+<a id="fn-observations-74"></a>
+
+### `BlockMoments` · fields
+
+Store online statistics for a scalar component in a fixed-size immutable record. Centering at the first sample limits precision loss for large offsets.
+
+```text
+BlockMoments(
+    origin::Float64, mean::Float64, m2::Float64, partial::Float64, blockmean::Float64,
+    blockm2::Float64)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `origin` | First sample value. Initialize all fields to zero for an empty record. |
+| `mean` | Running mean of samples after subtracting `origin`. |
+| `m2` | Sum of squared deviations of samples from their mean. |
+| `partial` | Running sum of `x − origin` in the unfinished block. |
+| `blockmean` | Mean of the complete block means of `x − origin`. |
+| `blockm2` | Sum of squared deviations of complete centered block means from `blockmean`. |
+
+**Object and usage**<br>
+Return a `BlockMoments` record. The caller supplies sample index and block size separately.
+
+[`src/Observations.jl · L74`](../src/Observations.jl#L74) · [中文](functions_cn.md#fn-observations-74) · [↑ Section](#storage) · [↑ Contents](#index)
+
+<a id="fn-observations-103"></a>
+
+### `Measurement` · fields
+
+Hold samples, online moments or both for a scalar, vector or matrix observable. Each observable in a named tuple has separate storage.
+
+```text
+Measurement(
+    shape::NTuple{N, Int}, samples::Union{Nothing, Matrix{Float64}},
+    moments::Union{Nothing, Array{BlockMoments, N}})
+```
+
+| Field | Meaning |
+| --- | --- |
+| `shape` | Shape of one observation. Use `()` for a scalar, `(L,)` for a vector and `(L₁,L₂)` for a matrix. |
+| `samples` | A `Float64` matrix with one row per sample and one column per component in Julia column-major order. Use `nothing` for statistics alone. |
+| `moments` | Array of `BlockMoments` matching `shape`, zero-dimensional for a scalar. Use `nothing` for samples alone. |
+
+**Object and usage**<br>
+Return a `Measurement`. The record is immutable and the sampling loop writes into its arrays.
+
+[`src/Observations.jl · L103`](../src/Observations.jl#L103) · [中文](functions_cn.md#fn-observations-103) · [↑ Section](#storage) · [↑ Contents](#index)
 
 <a id="weights"></a>
 
@@ -1937,7 +2089,7 @@ Update the cell and bond codes in place for accepted moves. A line with no endpo
 
 [↑ Contents](#index) · [中文](functions_cn.md#loop)
 
-[`sampling_int`](#fn-sampling-1) · [`make_output`](#fn-sampling-8) · [`measure!`](#fn-sampling-15) · [`run_chain`](#fn-sampling-26) · [`_checked_statistic`](#fn-analysis-2)
+[`sampling_int`](#fn-sampling-1) · [`run_chain`](#fn-sampling-8) · [`_checked_statistic`](#fn-analysis-2) · [`collect_measurements!`](#fn-sampling-39) · [`block_diagnostics`](#fn-analysis-70) · [`_occupation_slice`](#fn-observations-4) · [`Base.size`](#fn-observations-15) · [`Base.getindex`](#fn-observations-16) · [`_occupations`](#fn-observations-32) · [`prepare_observer`](#fn-observations-46) · [`accumulate_block`](#fn-observations-83) · [`make_output`](#fn-observations-109) · [`record_component!`](#fn-observations-122) · [`measure!`](#fn-observations-138) · [`sample_traces`](#fn-observations-159) · [`component_stats`](#fn-observations-164) · [`measurement_stats`](#fn-observations-174) · [`finish_output`](#fn-observations-187)
 
 <a id="fn-sampling-1"></a>
 
@@ -1963,50 +2115,6 @@ Returns an `Int`. Rejects booleans, values below the bound and nonintegers.
 
 <a id="fn-sampling-8"></a>
 
-### `make_output`
-
-Allocate measurement storage according to the number of callbacks.
-
-```text
-make_output(observe, n)
-```
-
-| Parameter | Meaning |
-| --- | --- |
-| `observe` | One callback or a nonempty tuple or vector of callbacks. |
-| `n` | Number of retained measurements. |
-
-**Return value and side effects**<br>
-Returns an uninitialized vector of `Float64` values or an `n`-row matrix with one column per callback.
-
-[`src/Sampling.jl · L8`](../src/Sampling.jl#L8) · [中文](functions_cn.md#fn-sampling-8) · [↑ Section](#loop) · [↑ Contents](#index)
-
-<a id="fn-sampling-15"></a>
-
-### `measure!`
-
-Evaluate observables on the current cell and write one measurement record.
-
-```text
-measure!(dest::Vector, index, f::F, c) where F
-measure!(dest::Matrix, index, fs, c)
-```
-
-| Parameter | Meaning |
-| --- | --- |
-| `dest` | Output vector for one callback, matrix for a collection. |
-| `index` | One-based destination element or row. |
-| `f` | Scalar callback for a vector destination. |
-| `fs` | Ordered callback collection for a matrix destination. |
-| `c` | Cell passed to every callback, to be treated as read-only. |
-
-**Return value and side effects**<br>
-Mutates `dest` and returns `nothing`.
-
-[`src/Sampling.jl · L15`](../src/Sampling.jl#L15) · [`src/Sampling.jl · L19`](../src/Sampling.jl#L19) · [中文](functions_cn.md#fn-sampling-15) · [↑ Section](#loop) · [↑ Contents](#index)
-
-<a id="fn-sampling-26"></a>
-
 ### `run_chain`
 
 Advance a sampler from its current state, applying warmup, thinning, measurement and diagnostics.
@@ -2015,7 +2123,7 @@ Advance a sampler from its current state, applying warmup, thinning, measurement
 run_chain(
     s, params, observe::F;
     copy_cell::Bool=false, check_every::Integer=0, cutoff::Symbol=:warn,
-    return_info::Bool=false) where F
+    return_info::Bool=false, output::Symbol=:samples, blocksize=nothing) where F
 ```
 
 | Parameter | Meaning |
@@ -2025,16 +2133,18 @@ run_chain(
 | `params.Niter` | Required positive number of rows retained after warmup and thinning. |
 | `params.warmup` | Nonnegative number of initial sweeps to discard, default 0. |
 | `params.thin` | Positive number of sweeps per retained row, default 1. Total sweeps are `warmup + thin*Niter`. |
-| `observe` | A callback `f(c)` returning a scalar convertible to `Float64`, or a nonempty tuple or vector of callbacks evaluated in column order. |
+| `observe` | Once per retained row, `f(c)` returns a real scalar, vector, matrix or nested named tuple of these. Keep shapes, field names and field order fixed. A tuple or vector of callbacks requires one scalar per callback. |
+| `output` | `:samples` (default) saves the trace, `:stats` keeps online statistics only, and `:both` returns `(; samples, stats)` for the same chain. |
+| `blocksize` | Records per complete block for statistics. `nothing` uses `isqrt(params.Niter)`. Supply a positive integer allowing at least two blocks. Ignored for `:samples`. |
 | `copy_cell` | Default `false` borrows the live cell. With `true`, copy mutable state once per recorded row. All its callbacks share that copy. |
 | `check_every` | Consistency-check interval in sweeps, including warmup. A nonnegative integer, with 0 disabling checks by default. |
 | `cutoff` | If the thermal peak order after warmup reaches `0.95M`, warn with `:warn` (default), throw with `:error` or suppress with `:ignore`. Projector runs never trigger the cutoff. |
 | `return_info` | Default `false`. Set to `true` to return data with diagnostics. |
 
 **Return value and side effects**<br>
-One callback yields a vector of length `Niter`. A collection yields an `Niter × number of observables` matrix. With `return_info=true` the named tuple contains `data`, `warmup`, `thin`, `sweeps`, `peak_count` and `near_cutoff`. The peak covers every post-warmup sweep, including unsaved sweeps.
+`:samples` returns `Float64` arrays with `Niter` first. Named tuples store traces by field. Callback collections yield one column per function. `:stats` returns componentwise `mean`, `std`, `stderr`, `tau_int` and `ess` plus `nblocks`, `blocksize`, `used` and `discarded` for the run. Only statistics omit an incomplete tail. With `return_info=true` the chosen result is under `data` alongside `warmup`, `thin`, `sweeps`, `peak_count` and `near_cutoff`. The peak covers all post-warmup sweeps.
 
-[`src/Sampling.jl · L26`](../src/Sampling.jl#L26) · [中文](functions_cn.md#fn-sampling-26) · [↑ Section](#loop) · [↑ Contents](#index)
+[`src/Sampling.jl · L8`](../src/Sampling.jl#L8) · [中文](functions_cn.md#fn-sampling-8) · [↑ Section](#loop) · [↑ Contents](#index)
 
 <a id="fn-analysis-2"></a>
 
@@ -2055,6 +2165,331 @@ _checked_statistic(transform, x)
 Returns a finite `Float64`. Throws for non-real or nonfinite outputs.
 
 [`src/Analysis.jl · L2`](../src/Analysis.jl#L2) · [中文](functions_cn.md#fn-analysis-2) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-sampling-39"></a>
+
+### `collect_measurements!`
+
+Advance through warmup and thinning. Infer the layout from the first retained row. Even `:both` calls the observer only once per row.
+
+```text
+collect_measurements!(
+    s, observer::F, n, warmup, thin, total, copy_cell, check_every, output, b) where F
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `s` | Current sampler to advance in place. |
+| `observer` | Callable prepared by `prepare_observer`, accepting the current cell. |
+| `n` | Number of measurements after warmup and thinning. |
+| `warmup` | Initial sweeps to discard. |
+| `thin` | Sweeps per retained row. |
+| `total` | Total sweeps, `warmup + n*thin`. |
+| `copy_cell` | Default `false` borrows the live cell. With `true`, copy mutable state once per recorded row. All its callbacks share that copy. |
+| `check_every` | Consistency-check interval in sweeps, including warmup. A nonnegative integer, with 0 disabling checks by default. |
+| `output` | `:samples` (default) saves the trace, `:stats` keeps online statistics only, and `:both` returns `(; samples, stats)` for the same chain. |
+| `b` | Zero for samples only, otherwise the validated block size. |
+
+**Return value and side effects**<br>
+Returns the result and peak count as a pair. The callback never runs during warmup.
+
+[`src/Sampling.jl · L39`](../src/Sampling.jl#L39) · [中文](functions_cn.md#fn-sampling-39) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-analysis-70"></a>
+
+### `block_diagnostics`
+
+Estimate integrated autocorrelation time and effective sample count from raw and block-mean variances.
+
+```text
+block_diagnostics(rawvar, blockvar, used, b)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `rawvar` | Sample variance of all observations in complete blocks. |
+| `blockvar` | Sample variance across the complete block means. |
+| `used` | Total number of records included. |
+| `b` | Records in each equal-length block. |
+
+**Return value and side effects**<br>
+Returns `(tau_int, ess)` with `tau_int=b*blockvar/(2*rawvar)` and `ess=used/(2*tau_int)`. Zero raw variance makes both undefined (`NaN`). If only the block variance vanishes, returns `(0, NaN)`.
+
+[`src/Analysis.jl · L70`](../src/Analysis.jl#L70) · [中文](functions_cn.md#fn-analysis-70) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-4"></a>
+
+### `_occupation_slice`
+
+Select the occupation measurement slice from the imaginary-time boundary condition.
+
+```text
+_occupation_slice(c::Cell{Thermal})
+_occupation_slice(c::Cell{Projector})
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `c` | A thermal cell or a projector cell with an even number of operators. |
+
+**Return value and side effects**<br>
+Return the number of operators applied before measurement, zero for a thermal cell or `c.M÷2` for a projector cell.
+
+[`src/Observations.jl · L4`](../src/Observations.jl#L4) · [`src/Observations.jl · L5`](../src/Observations.jl#L5) · [中文](functions_cn.md#fn-observations-4) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-15"></a>
+
+### `Base.size`
+
+Query the dimensions of a lazy pair-occupation matrix.
+
+```text
+Base.size(a::OccupationPairs)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `a` | An `OccupationPairs` backed by a length-`L` occupation vector. |
+
+**Return value and side effects**<br>
+Return `(L, L)` without evaluating any matrix entries.
+
+[`src/Observations.jl · L15`](../src/Observations.jl#L15) · [中文](functions_cn.md#fn-observations-15) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-16"></a>
+
+### `Base.getindex`
+
+Evaluate the occupation product in one configuration on access to `a[i,j]`.
+
+```text
+Base.getindex(a::OccupationPairs, i::Int, j::Int)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `a` | Read-only `OccupationPairs` matrix to index. |
+| `i` | Row site index in `1:size(a,1)`. |
+| `j` | Column site index in `1:size(a,2)`. |
+
+**Return value and side effects**<br>
+Return a `Bool` that is true when both sites are excited. Each diagonal entry equals the corresponding site occupation.
+
+[`src/Observations.jl · L16`](../src/Observations.jl#L16) · [中文](functions_cn.md#fn-observations-16) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-32"></a>
+
+### `_occupations`
+
+Assemble three occupation observables from a single Boolean vector.
+
+```text
+_occupations(x)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `x` | Nonempty `Vector{Bool}` in site order. It may be a working buffer overwritten at the next measurement. |
+
+**Return value and side effects**<br>
+Return a named tuple. The scalar `n` is the current excited fraction, `n_i` refers to `x` and `n_in_j` is its lazy outer product. Treat both arrays as read-only.
+
+[`src/Observations.jl · L32`](../src/Observations.jl#L32) · [中文](functions_cn.md#fn-observations-32) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-46"></a>
+
+### `prepare_observer`
+
+Prepare a measurement callback with reusable storage for a single chain.
+
+```text
+prepare_observer(observe, c)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `observe` | One callback or a nonempty tuple or vector of real scalar callbacks. A single callback can return multiple array observables in a named tuple. |
+| `c` | Initial cell supplying the occupation buffer size and element type. Preparation makes no measurement calls. |
+
+**Return value and side effects**<br>
+For a callback collection, return a closure reusing a `Float64` vector. A direct `occupation_observables`, `n_i` or `n_in_j` callback gets a closure reusing a Boolean vector. The sampler consumes each result before reuse. Direct projector callbacks `n` and `density` also reuse a buffer. Other single callbacks are returned unchanged.
+
+[`src/Observations.jl · L46`](../src/Observations.jl#L46) · [中文](functions_cn.md#fn-observations-46) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-83"></a>
+
+### `accumulate_block`
+
+Update the running mean and sum of squared deviations with one scalar observation. Update the moments of block means whenever a block closes.
+
+```text
+accumulate_block(a::BlockMoments, x, k, b)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `a` | The `BlockMoments` for the preceding `k-1` samples. Start from an all-zero record. |
+| `x` | New finite real sample of this component. |
+| `k` | Consecutive sample index starting at one. |
+| `b` | Fixed positive integer number of samples per block. |
+
+**Return value and side effects**<br>
+Return an updated `BlockMoments` and leave the input unchanged. Reset `partial` to zero when `k % b == 0`.
+
+[`src/Observations.jl · L83`](../src/Observations.jl#L83) · [中文](functions_cn.md#fn-observations-83) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-109"></a>
+
+### `make_output`
+
+Allocate output storage using the shape and fields of the first retained observation.
+
+```text
+make_output(value, rows, b)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `value` | A real scalar, vector, matrix or nonempty named tuple of these values, possibly nested. Subsequent observations must preserve shapes and field order. |
+| `rows` | Number of raw sample rows. Set to zero for `output=:stats` and to `params.Niter` otherwise. |
+| `b` | Positive integer block size for online statistics, or zero when storing only samples. |
+
+**Return value and side effects**<br>
+Return a `Measurement` or a named tuple preserving the input fields. Moments start at zero and sample storage is uninitialized. Use `measure!` to record the first sample as well.
+
+[`src/Observations.jl · L109`](../src/Observations.jl#L109) · [中文](functions_cn.md#fn-observations-109) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-122"></a>
+
+### `record_component!`
+
+Record one real component of a measurement, updating samples and moments according to the output mode.
+
+```text
+record_component!(out, k, j, x, b, used)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `out` | The `Measurement` for this scalar or array. |
+| `k` | One-based retained sample index. |
+| `j` | One-based component index in Julia column-major order. Use 1 for a scalar. |
+| `x` | Real value convertible to `Float64`. Statistics require finite converted values even in the incomplete tail. |
+| `b` | Block size, zero with statistics disabled. |
+| `used` | Number of samples covered by complete blocks, zero in samples-only mode. |
+
+**Return value and side effects**<br>
+Write `out.samples[k,j]` when storing samples. Update `out.moments[j]` when collecting statistics and `k ≤ used`. Return `nothing`.
+
+[`src/Observations.jl · L122`](../src/Observations.jl#L122) · [中文](functions_cn.md#fn-observations-122) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-138"></a>
+
+### `measure!`
+
+Check and record the full result of one callback, recursing through named tuple fields.
+
+```text
+measure!(out::Measurement, k, value, b, used)
+measure!(out::NamedTuple, k, value, b, used)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `out` | A `Measurement` or a corresponding nested named tuple allocated by `make_output`. |
+| `k` | One-based index of the current retained sample. |
+| `value` | Current observation. Scalars and arrays must match the initial shapes. Named tuple field names and order must stay fixed. |
+| `b` | Samples per statistical block, zero when only storing samples. |
+| `used` | Total samples in complete blocks for statistics, zero when statistics are disabled. |
+
+**Return value and side effects**<br>
+Write each component into `out` and return `nothing`. The callback can reuse its buffers on the next call.
+
+[`src/Observations.jl · L138`](../src/Observations.jl#L138) · [`src/Observations.jl · L152`](../src/Observations.jl#L152) · [中文](functions_cn.md#fn-observations-138) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-159"></a>
+
+### `sample_traces`
+
+Restore flattened sample columns to arrays with the sample axis first.
+
+```text
+sample_traces(out)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `out` | A `Measurement` or corresponding named tuple with completed sample storage for `:samples` or `:both`. |
+
+**Return value and side effects**<br>
+Return `Float64` arrays sharing the sample storage, preserving any named tuple fields. Each array has shape `(Niter, shape...)` including the incomplete tail.
+
+[`src/Observations.jl · L159`](../src/Observations.jl#L159) · [中文](functions_cn.md#fn-observations-159) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-164"></a>
+
+### `component_stats`
+
+Compute the mean, sample dispersion, error of the mean and autocorrelation diagnostics for one component from complete blocks.
+
+```text
+component_stats(a::BlockMoments, used, b)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `a` | The component’s `BlockMoments` accumulated over complete blocks only. |
+| `used` | Number of samples used, a multiple of `b` and at least `2b`. |
+| `b` | Positive integer number of samples per block, giving `B = used ÷ b` complete blocks. |
+
+**Return value and side effects**<br>
+Return `mean`, `std`, `stderr`, `tau_int` and `ess`. The raw sample standard deviation `std` uses variance denominator `used−1`. The standard error `stderr` is the sample standard deviation of block means divided by `√B`. Integrated autocorrelation time `tau_int` is in retained sample intervals. Effective sample size `ess` and `tau_int` are `NaN` for a constant trace.
+
+[`src/Observations.jl · L164`](../src/Observations.jl#L164) · [中文](functions_cn.md#fn-observations-164) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-174"></a>
+
+### `measurement_stats`
+
+Summarize online statistics component by component, preserving the shape and nested fields of one observation.
+
+```text
+measurement_stats(out, used, b)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `out` | A `Measurement` or corresponding named tuple containing online moments. |
+| `used` | Sample count in complete blocks shared by all components. |
+| `b` | Positive integer block size. At least two complete blocks are required. |
+
+**Return value and side effects**<br>
+Return a named tuple with top-level fields `mean`, `std`, `stderr`, `tau_int` and `ess`. For example, `r.mean.n_i` is the site mean vector and `r.stderr.n_in_j` gives elementwise errors for unconnected moments.
+
+[`src/Observations.jl · L174`](../src/Observations.jl#L174) · [中文](functions_cn.md#fn-observations-174) · [↑ Section](#loop) · [↑ Contents](#index)
+
+<a id="fn-observations-187"></a>
+
+### `finish_output`
+
+Assemble one chain’s result in the requested output mode and attach block accounting to statistics.
+
+```text
+finish_output(out, output, total, used, b)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `out` | Completed `Measurement` or named tuple from the sampling loop. |
+| `output` | Validated output mode. Use `:samples` for raw samples, `:stats` for online statistics or `:both` for both. |
+| `total` | Total retained sample count `params.Niter` after warmup and thinning. |
+| `used` | Samples used for statistics, `total − total % b`. Set to zero for samples alone. |
+| `b` | Block size for online statistics, zero for samples alone. |
+
+**Return value and side effects**<br>
+Return all samples, statistics or a named tuple with `samples` and `stats`. Statistics also include `blocksize`, `nblocks`, `used` and `discarded`. Only statistics omit the incomplete tail. Raw samples retain all `total` rows.
+
+[`src/Observations.jl · L187`](../src/Observations.jl#L187) · [中文](functions_cn.md#fn-observations-187) · [↑ Section](#loop) · [↑ Contents](#index)
 
 <a id="wrapper"></a>
 
@@ -3790,7 +4225,7 @@ The functions below belong to standalone scripts. `using RydbergQMC` imports onl
 
 [↑ Contents](#index) · [中文](functions_cn.md#examples)
 
-[`entropy_example`](#fn-examples-entropy-5) · [`finite_example`](#fn-examples-finitet_example-5) · [`finite_example → energy`](#fn-examples-finitet_example-14) · [`report`](#fn-examples-report-4) · [`save_trace`](#fn-examples-report-9) · [`save_trace → x`](#fn-examples-report-30) · [`save_trace → y`](#fn-examples-report-31) · [`square_example`](#fn-examples-square-4) · [`square_example → pair`](#fn-examples-square-9) · [`zero_example`](#fn-examples-zerot_example-5) · [`zero_example → energy`](#fn-examples-zerot_example-14)
+[`entropy_example`](#fn-examples-entropy-5) · [`finite_example`](#fn-examples-finitet_example-5) · [`finite_example → energy`](#fn-examples-finitet_example-14) · [`report`](#fn-examples-report-4) · [`save_trace`](#fn-examples-report-9) · [`save_trace → x`](#fn-examples-report-30) · [`save_trace → y`](#fn-examples-report-31) · [`square_example`](#fn-examples-square-4) · [`square_example → pair`](#fn-examples-square-9) · [`zero_example`](#fn-examples-zerot_example-5) · [`zero_example → energy`](#fn-examples-zerot_example-14) · [`connected_stderr`](#fn-examples-observations-5) · [`connected_stderr → omitted_means`](#fn-examples-observations-11) · [`observations_example`](#fn-examples-observations-49) · [`observations_example → observe`](#fn-examples-observations-72) · [`observations_example → energy`](#fn-examples-observations-85) · [`pair_reference`](#fn-examples-observations-27) · [`save_observation_csv`](#fn-examples-observations-124) · [`save_observation_plot`](#fn-examples-observation_plot-4)
 
 <a id="fn-examples-entropy-5"></a>
 
@@ -4001,6 +4436,167 @@ energy(m)
 Returns the total energy from `projector_energy` using the enclosing model and full length `K`.
 
 [`examples/zeroT_example.jl · L14`](../examples/zeroT_example.jl#L14) · [中文](functions_cn.md#fn-examples-zerot_example-14) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-5"></a>
+
+### `connected_stderr`
+
+Estimate the standard error of the connected correlation `Cᵢⱼ = ⟨nᵢnⱼ⟩ − ⟨nᵢ⟩⟨nⱼ⟩` by omitting the same block from all three correlated measurements.
+
+```text
+connected_stderr(samples, i, j, blocksize)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `samples` | Raw occupation samples with aligned fields `n_i` and `n_in_j` of shape `Niter × L` and `Niter × L × L`. |
+| `i` | First site index in `1:L`. |
+| `j` | Second site index in `1:L`. |
+| `blocksize` | Positive integer number of consecutive samples per block. Match the online block size and keep at least two full blocks. |
+
+**Return value and side effects**<br>
+Drops the incomplete tail and returns the delete-one-block jackknife standard error of `Cᵢⱼ`. The built-in `stats.stderr.n_in_j[i,j]` describes the unconnected moment `⟨nᵢnⱼ⟩` alone.
+
+[`examples/observations.jl · L5`](../examples/observations.jl#L5) · [中文](functions_cn.md#fn-examples-observations-5) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-11"></a>
+
+### `connected_stderr → omitted_means`
+
+Local helper in `connected_stderr` that computes leave-one-block-out means of one observable from block sums.
+
+```text
+omitted_means(x)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `x` | Chronological scalar trace for one site or site pair. Full blocks span the first `used` entries. |
+
+**Return value and side effects**<br>
+Returns a vector of length `nblocks`. Entry `k` is the mean after deleting block `k`.
+
+[`examples/observations.jl · L11`](../examples/observations.jl#L11) · [中文](functions_cn.md#fn-examples-observations-11) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-49"></a>
+
+### `observations_example`
+
+Demonstrate `:stats`, `:both` and `:samples` on a seven-site open chain. Replay the projector trajectory with the same seed to check one site trace.
+
+```text
+observations_example(seed=2026)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `seed` | Seed for the thermal `Xoshiro` generator, default 2026. The projector chain uses `seed + 1`. |
+
+**Return value and side effects**<br>
+Prints energies and ED references for both ensembles, density, site occupations, correlations and block errors. Compares two finite projection lengths. Returns `(; thermal, run, C)` containing the thermal result with diagnostics, the projector result and the connected correlation matrix at the projector midpoint.
+
+[`examples/observations.jl · L49`](../examples/observations.jl#L49) · [中文](functions_cn.md#fn-examples-observations-49) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-72"></a>
+
+### `observations_example → observe`
+
+Local projector callback combining an operator count with midpoint occupation measurements in one named tuple.
+
+```text
+observe(c)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `c` | Read-only `Cell` borrowed from the current projector chain. |
+
+**Return value and side effects**<br>
+Returns `m`, `n`, `n_i` and `n_in_j` for the single-site identity count, mean excitation density, site occupations and unconnected pair products.
+
+[`examples/observations.jl · L72`](../examples/observations.jl#L72) · [中文](functions_cn.md#fn-examples-observations-72) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-85"></a>
+
+### `observations_example → energy`
+
+Local energy transform used by `block_stats` in the observations example, recomputed after each block omission.
+
+```text
+energy(m)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `m` | Mean single-site identity count over all complete blocks or a leave-one-block-out subset, with `0 < m ≤ params.M`. |
+
+**Return value and side effects**<br>
+Returns total energy via `projector_energy` using the enclosing model and full projector length `params.M`.
+
+[`examples/observations.jl · L85`](../examples/observations.jl#L85) · [中文](functions_cn.md#fn-examples-observations-85) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-27"></a>
+
+### `pair_reference`
+
+Use a dense matrix on a small system to evaluate one pair at the exact projector midpoint or in the ground state.
+
+```text
+pair_reference(lat, model, i, j; M=nothing)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `lat` | Lattice defining the Hamiltonian, with at most 12 sites. |
+| `model` | An `SSEModel` with the same interaction matrix as `lat`. The calculation uses the SSE flip sign and `model.shift`. |
+| `i` | First site index in `1:lat.L`. |
+| `j` | Second site index in `1:lat.L`. |
+| `M` | Default `nothing` selects a lowest-energy eigenstate. A positive even full length projects an equal-amplitude state for `M÷2` steps. |
+
+**Return value and side effects**<br>
+Returns `(; ni, nj, Q, C)` with the two marginal excitation probabilities, the joint probability and the connected correlation.
+
+[`examples/observations.jl · L27`](../examples/observations.jl#L27) · [中文](functions_cn.md#fn-examples-observations-27) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observations-124"></a>
+
+### `save_observation_csv`
+
+Export the site and pair estimates from the observations example as two tables.
+
+```text
+save_observation_csv(result, dir)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `result` | Result of `observations_example()`, including the projector traces needed for paired block omissions. |
+| `dir` | Output directory, created if needed. |
+
+**Return value and side effects**<br>
+Writes or replaces `sites.csv` for both ensembles and `pairs.csv` for the projector midpoint, including separate errors on the joint and connected moments. Returns the paths `(; sites, pairs)`.
+
+[`examples/observations.jl · L124`](../examples/observations.jl#L124) · [中文](functions_cn.md#fn-examples-observations-124) · [↑ Section](#examples) · [↑ Contents](#index)
+
+<a id="fn-examples-observation_plot-4"></a>
+
+### `save_observation_plot`
+
+Plot the seven-site excitation profiles and the connected correlation matrix at the projector midpoint side by side.
+
+```text
+save_observation_plot(result, path)
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `result` | Output of `observations_example()`. The labels use the example settings `β=2` and `M=256`. |
+| `path` | Destination path for the SVG file. |
+
+**Return value and side effects**<br>
+Creates the parent directory, writes or replaces the figure and returns `path`. Error bars show one block standard error. The matrix color scale runs from `−0.25` to `0.25`.
+
+[`examples/observation_plot.jl · L4`](../examples/observation_plot.jl#L4) · [中文](functions_cn.md#fn-examples-observation_plot-4) · [↑ Section](#examples) · [↑ Contents](#index)
 
 <a id="bench"></a>
 

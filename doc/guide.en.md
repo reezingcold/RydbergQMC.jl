@@ -2,20 +2,21 @@
 
 [中文手册](guide.zh-CN.md) · [Project home](../README.md) · [Four-chain results](validation.txt)
 
-Use **finite-temperature SSE** for an equilibrium trace at a specified inverse temperature β. Use **projector SSE** for a ground-state calculation and increase the total projector length until the observable stabilizes. Both methods return correlated samples. Energies in this guide are totals. Divide by the site count L for energy per atom.
+Use **finite-temperature SSE** for an equilibrium trace at a specified inverse temperature β. Use **projector SSE** for a ground-state calculation and increase the total projector length until the observable stabilizes. Successive samples in either method can be correlated. Energies in this guide are totals. Divide by the site count L for energy per atom.
 
 ## 1. Run and verify
 
-From the repository root, use Julia 1.10 or later. The validation runs below used Julia 1.13.0 on macOS ARM64. The runtime dependencies are Random and LinearAlgebra. Neither Python nor a plotting package is required.
+From the repository root, use Julia 1.10 or later. The validation runs below used Julia 1.13.0 on macOS ARM64. The project uses the standard libraries Random, LinearAlgebra and SparseArrays. The chart example also uses the Printf standard library. No extra plotting packages are needed.
 
 ```sh
 julia --project=. test/runtests.jl
 julia --project=. examples/finiteT_example.jl --plot --csv
 julia --project=. examples/zeroT_example.jl --plot --csv
 julia --project=. examples/square.jl
+julia --project=. examples/observations.jl --csv --plot
 ```
 
-The first command runs the test suite directly. Julia's package test command is `julia --project=. -e 'using Pkg; Pkg.test()'`. For the two chain examples, `--plot` writes an SVG and `--csv` writes the sample index, count, running energy and ED level. The files are named `finiteT` and `zeroT` in `results/`. Repeating a command with the same flags replaces those example outputs. The square example prints a projection-length sweep.
+The first command runs the test suite directly. Julia's package test command is `julia --project=. -e 'using Pkg; Pkg.test()'`. For the `finiteT` and `zeroT` scripts, `--plot` writes an SVG and `--csv` writes the sample index, count, running energy and ED level. The files are named `finiteT` and `zeroT` in `results/`. Repeating a command with the same flags replaces those example outputs. The square example prints a projection-length sweep. The [observations example](observations_en.md) writes two CSV tables and an SVG to `results/observations/`.
 
 ## 2. Model and geometry
 
@@ -56,7 +57,7 @@ E = block_stats(run.data[:,1]; blocksize=250, transform=n -> finite_energy(m, β
 @show E.estimate E.stderr ρ.estimate run.peak_count exact_energy(lat, m.Ω, m.δ; β)
 ```
 
-The time direction is periodic. M is a maximum expansion order. The count n includes every non-padding operator. The package returns the physical energy after restoring the shift S from the operator decomposition, $E_β=S-\langle n\rangle/β$. The thermal density uses the initial state, a valid equal-time slice of the trace.
+The time direction is periodic. M is a maximum expansion order. The expansion order $n_{\rm op}$ counts every non-padding operator. The package returns the physical energy after restoring the shift S from the operator decomposition, $E_\beta=S-\langle n_{\rm op}\rangle/\beta$. The thermal density uses the initial state, a valid equal-time slice of the trace.
 
 A peak order at or above 95% of M after warmup triggers the default warning. Use `cutoff=:error` to reject a run or `:ignore` for deliberate truncation tests. This heuristic does not bound the truncation error. Repeat at larger M to verify convergence. A larger M does not lower the temperature.
 
@@ -94,34 +95,68 @@ The two energy estimates can differ at finite K. For a 2×2 square with V=1.2, �
 
 | Option | Semantics |
 |---|---|
-| `M`, `Niter` | Positive integers. Niter is the number of retained rows |
+| `M`, `Niter` | Positive integers. Niter counts measurements after warmup and thinning |
 | `warmup=0`, `thin=1` | Total sweeps = warmup + Niter × thin. The first retained sample follows warmup + thin sweeps |
 | `rng`, `initial` | Pass a separate RNG for each chain. The default initial state is random. Supply a length-L Boolean vector to choose one |
 | `return_info=true` | Return data, warmup, thin, sweeps, peak_count and near_cutoff. The cutoff flag applies only to thermal runs |
 | `check_every=k` | Check every k sweeps, including warmup. Zero disables checks |
 | `copy_cell=true` | Copy the operator string and initial state once per retained row. The read-only model stays shared |
 
-One scalar callback produces a Float64 vector. A tuple or vector of callbacks produces an Niter × number-of-observables matrix. Prefer a tuple for a fixed set of functions. Treat the live cell and model as read-only. Keep `copy(c)` if a callback must retain a snapshot. All callbacks for a row see the same cell.
+The [`observe` tutorial](observations_en.md) compares all three output modes on a seven-site chain, then checks block size and projection bias and exports the results.
 
-Use `state_at(c, p)` for the state after p operators, with p from 0 to M. For repeated measurements, reuse a Boolean buffer. The following code measures the pair occupation on the diagonal of a square.
+### Choose a callback
+
+Both SSE samplers call `observe(c)` once per retained sample. Treat the live cell and model as read-only. Keep `copy(c)` if you need a snapshot. All callbacks for a given sample see the same cell.
+
+| Single callback | One measurement | Shape with `output=:samples` |
+|---|---|---|
+| `n` or `density` | Spatial mean of the occupations | `(Niter,)` |
+| `n_i` | Occupation of every site | `(Niter, L)` |
+| `c -> n_i(c, i)` | Occupation of site `i` | `(Niter,)` |
+| `n_in_j` | Products for all pairs, including the diagonal | `(Niter, L, L)` |
+| `c -> n_in_j(c, i, j)` | Product for one pair | `(Niter,)` |
+| `occupation_observables` | Spatial mean, site vector and product matrix from one state | Named tuple with fields `n`, `n_i`, `n_in_j` of the shapes above |
+
+Sites are numbered from 1. `n(c)` is the spatial mean occupation. The legacy field `c.n` is an operator count. The built-in occupation functions use the initial slice of the thermal trace or the midpoint of the projector. For a different slice, call `state_at(c, p)` after `p` operators, where `0 ≤ p ≤ c.M`. Reuse a length-`L` Boolean buffer with `state_at!(buf, c, p)` for repeated measurements.
+
+In a direct call to `occupation_observables(c)`, the Boolean matrix `n_in_j` reads its entries from the vector `n_i` on demand. Treat both fields as read-only.
+
+One callback can return a `Real`, a real vector or matrix, or a nested `NamedTuple` of these. Keep field names, order and dimensions fixed. Statistics require finite values. For example, `c -> (energy=boundary_energy(c), sites=n_i(c))` measures a scalar and a vector together in projector mode. Passing a tuple or vector **of `k` callbacks** instead requires each function to return a scalar and gives `Niter × k` samples.
+
+### Choose the result
+
+- `output=:samples` (default) returns all `Niter` observations as `Float64` arrays with the sample axis first. Named tuples preserve the field names.
+- `output=:stats` accumulates statistics online. Each of `mean`, `std`, `stderr`, `tau_int` and `ess` follows the structure and dimensions of one observation. For multiple scalar callbacks each field is a length-`k` vector.
+- `output=:both` returns `(; samples, stats)`. With `return_info=true` the sampler places the selected result under `.data`, for example `result.data.stats.mean`.
+
+The keyword `blocksize` only affects statistics. Its default is `isqrt(params.Niter)`. For a positive block length `b`, at least two full blocks are required. The statistics use the first `b * (params.Niter ÷ b)` observations. A partial final block stays in the raw samples. The statistics also report `blocksize`, `nblocks`, `used` and `discarded`. Keeping all `n_in_j` samples takes `8 * params.Niter * L^2` bytes for the array elements alone. Use `:stats` when the full trace is unnecessary.
+
+For a 2×2 square, first measure the probability that sites 1 and 4 are both excited. Then measure all sites and pairs to form the connected correlation matrix.
 
 ```julia
 using RydbergQMC, Random
-let buf = Vector{Bool}(undef, 4)
-    function pair(c)
-        x = state_at!(buf, c, c.M÷2)
-        return x[1] && x[4]
-    end
-    m = SSEModel(rydberg_square_obc(2, 2, 1.2); Ω=1.5, δ=-0.65)
-    pairs = zero_temperature_sse(m, (M=64, warmup=500, Niter=10_000), pair;
-        rng=Xoshiro(52))
-    @show block_stats(pairs; blocksize=200)
-end
+square = SSEModel(rydberg_square_obc(2, 2, 1.2); Ω=1.5, δ=-0.65)
+params = (M=64, warmup=500, Niter=10_000)
+pair = zero_temperature_sse(square, params, c -> n_in_j(c, 1, 4);
+                            rng=Xoshiro(52), output=:both, blocksize=200)
+@show pair.stats.mean pair.stats.std pair.stats.stderr
+@show block_stats(pair.samples; blocksize=200)
+
+r = zero_temperature_sse(square, params, occupation_observables;
+                         rng=Xoshiro(53), output=:stats, blocksize=200)
+C = r.mean.n_in_j .- r.mean.n_i * r.mean.n_i'
+@show r.mean.n r.mean.n_i r.stderr.n_i C[1,4]
 ```
 
-For manual stepping, create `s = thermal_sampler(m, β, M; rng)` or `s = projector_sampler(m, K; rng)`. Each `sweep!(s)` returns the live cell. Inspect it with `check(s.cell)`. One sampler and one scratch buffer per chain avoid shared mutable state.
+`r.mean.n_in_j` estimates the unconnected moment $\langle n_i n_j\rangle$. Its diagonal equals `r.mean.n_i` because the occupations are binary. `r.stderr.n_in_j` describes that moment alone. To estimate the uncertainty in `C`, recompute both moments and their difference in every jackknife replicate. The [1D tutorial](example_en.md) leaves out one independent chain at a time. The [measurement script](../examples/observations.jl) leaves out one block at a time from a single chain. See the [function reference](functions_en.md) for all arguments.
 
-`block_stats` uses complete consecutive blocks. It reports the transformed mean and a delete-one-block jackknife standard error. The default block size is the integer square root of the trace length. Check `used` and `discarded` for the incomplete trailing block. At least two full blocks are required. Compare several block sizes and keep many blocks for stable errors.
+For manual stepping, create `s = thermal_sampler(m, β, M; rng)` or `s = projector_sampler(m, K; rng)`. Each `sweep!(s)` returns the live cell. Inspect it with `check(s.cell)`. Use a separate sampler and scratch buffer per chain.
+
+### Interpret the statistics
+
+`mean` is the sample mean over complete blocks. `std` is the sample standard deviation of individual observations, using divisor `used - 1`. `stderr` is the standard deviation of the block means divided by the square root of the number of blocks. Compare several block lengths and retain enough blocks for a stable error estimate.
+
+Use `block_stats(samples; blocksize, transform)` on a saved scalar trace to analyze another block length or a nonlinear transformation. `estimate` is the transform of the mean. `stderr` comes from a delete-one-block jackknife that repeats the transform in every replicate. `std`, `tau_int` and `ess` refer to the untransformed samples. The default block length is `isqrt(length(samples))`. The same complete-block rule applies. Check `used` and `discarded` for the numbers of included and omitted observations.
 
 For raw data, $\tau_{int}\approx b\,\mathrm{var}(\bar x_b)/(2\,\mathrm{var}(x))$ in retained-sample intervals, and $ESS=N_{used}/(2\tau_{int})$. Independent samples have τ near 0.5. Negative correlation can give an ESS greater than the trace length. Constant traces have undefined diagnostics. Use `autocorrelation(x, maxlag)` for lags 0 through maxlag. Check independent starts and stability with longer warmup before trusting a small error.
 
